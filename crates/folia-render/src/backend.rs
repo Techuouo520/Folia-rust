@@ -1,6 +1,7 @@
 // Shared graphics backend selection and native fullscreen frame policy.
 
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use wgpu::Backends;
 pub use wgpu::PowerPreference;
@@ -145,6 +146,44 @@ pub async fn device_with_options(
 // Only a weak native-window handle is shared; winit dispatches native changes to its event loop.
 static WINDOW: Mutex<Weak<winit::window::Window>> = Mutex::new(Weak::new());
 static WINDOWS: Mutex<Vec<Weak<winit::window::Window>>> = Mutex::new(Vec::new());
+static MULTI_WINDOW_MAILBOX: AtomicBool = AtomicBool::new(false);
+static DISPLAY_RATE: Mutex<Option<(winit::monitor::MonitorHandle, std::time::Instant, u32)>> = Mutex::new(None);
+
+pub(crate) fn configure_multi_window_mailbox(enabled: bool) {
+    MULTI_WINDOW_MAILBOX.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn multi_window_nonblocking() -> bool {
+    MULTI_WINDOW_MAILBOX.load(Ordering::Relaxed)
+        && WINDOWS
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|window| window.is_visible() != Some(false) && window.is_minimized() != Some(true))
+            .take(2)
+            .count()
+            == 2
+}
+
+/// Replaces redraw feedback with a monitor-rate clock while native windows share nonblocking presentation.
+pub fn multi_window_refresh_rate() -> Option<u32> {
+    if !multi_window_nonblocking() {
+        return None;
+    }
+    let monitor = WINDOW.lock().upgrade().and_then(|window| window.current_monitor());
+    let Some(monitor) = monitor else { return Some(60) };
+    let now = std::time::Instant::now();
+    let mut cached = DISPLAY_RATE.lock();
+    if let Some((previous, at, rate)) = &*cached
+        && previous == &monitor
+        && now.saturating_duration_since(*at) < std::time::Duration::from_secs(1)
+    {
+        return Some(*rate);
+    }
+    let rate = monitor.refresh_rate_millihertz().filter(|rate| *rate > 1000).map_or(60, |rate| (rate + 500) / 1000);
+    *cached = Some((monitor, now, rate));
+    Some(rate)
+}
 
 /// Resolves a live compositor window without extending its lifetime beyond the operation.
 pub fn native_window(raw_id: u64) -> Option<Arc<winit::window::Window>> {

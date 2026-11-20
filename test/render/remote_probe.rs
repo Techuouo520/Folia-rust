@@ -31,6 +31,7 @@ mod windows {
     enum Message {
         App(App),
         Tick,
+        DragFinished(Result<DragResult, String>),
         Latest(Option<window::Id>),
         Raw(window::Id, u64),
         Shot(window::Screenshot),
@@ -42,6 +43,10 @@ mod windows {
         main: window::Id,
         main_raw: Option<u64>,
         window_only: bool,
+        drag_only: bool,
+        drag_main_visible: bool,
+        drag_display: bool,
+        drag: Option<Drag>,
         remote: Option<(window::Id, u64)>,
         closed_raw: Option<u64>,
         monitor: MemoryMonitor,
@@ -51,6 +56,65 @@ mod windows {
         reports: Arc<Mutex<Vec<Value>>>,
         shots: Arc<Mutex<Vec<window::Screenshot>>>,
         card_y: f32,
+    }
+
+    struct Drag {
+        move_events: usize,
+        result: Option<DragResult>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct DragResult {
+        position: [i32; 2],
+        commands: usize,
+        response_ms: Vec<f64>,
+        schedule_ms: Vec<f64>,
+        elapsed: Duration,
+    }
+
+    fn timings(values: &[f64]) -> Value {
+        let mut values = values.to_vec();
+        values.sort_by(f64::total_cmp);
+        json!({"samples":values.len(),"median_ms":values.get(values.len()/2),
+            "p95_ms":values.get(values.len()*95/100),"max_ms":values.last()})
+    }
+
+    // Moves only the private companion from a worker, without injecting an iced message for each step.
+    fn drag_window(native: Arc<winit::window::Window>) -> Result<DragResult, String> {
+        let origin = native.outer_position().unwrap();
+        let started = Instant::now();
+        let mut result = DragResult {
+            position: [origin.x, origin.y],
+            commands: 0,
+            response_ms: Vec::with_capacity(1500),
+            schedule_ms: Vec::with_capacity(1500),
+            elapsed: Duration::ZERO,
+        };
+        while started.elapsed() < Duration::from_secs(6) {
+            let due = started + Duration::from_millis(result.commands as u64 * 4);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let angle = result.commands as f64 * 0.07;
+            result.position = [origin.x + (angle.cos() * 96.0) as i32, origin.y + (angle.sin() * 42.0) as i32];
+            result.commands += 1;
+            let requested = Instant::now();
+            result.schedule_ms.push(requested.saturating_duration_since(due).as_secs_f64() * 1000.0);
+            native.set_outer_position(winit::dpi::PhysicalPosition::new(result.position[0], result.position[1]));
+            loop {
+                let actual = native.outer_position().unwrap();
+                if [actual.x, actual.y] == result.position {
+                    break;
+                }
+                if requested.elapsed() > Duration::from_secs(1) {
+                    return Err(format!("native move timed out: expected {:?}, got {actual:?}", result.position));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result.response_ms.push(requested.elapsed().as_secs_f64() * 1000.0);
+        }
+        result.elapsed = started.elapsed();
+        Ok(result)
     }
 
     impl Probe {
@@ -68,19 +132,32 @@ mod windows {
                     if let App::WindowReady(Some(id)) = &message {
                         self.main = *id;
                     }
-                    if matches!(message, App::VisualFrame | App::UiFrame) {
+                    if matches!(message, App::VisualFrame | App::UiFrame)
+                        && (!self.drag_only || self.drag.as_ref().is_some_and(|drag| drag.result.is_none()))
+                    {
                         let now = Instant::now();
                         if let Some(previous) = self.last_frame {
                             self.intervals.push(now.duration_since(previous).as_secs_f64() * 1000.0);
                         }
                         self.last_frame = Some(now);
                     }
+                    if let App::Remote(Remote::Event(id, iced::Event::Window(window::Event::Moved(_)), _)) = &message
+                        && self.remote.is_some_and(|(remote, _)| remote == *id)
+                        && let Some(drag) = &mut self.drag
+                        && drag.result.is_none()
+                    {
+                        drag.move_events += 1;
+                    }
                     self.action(message)
                 }
                 Message::Latest(Some(id)) => {
+                    if self.drag_only && id == self.main {
+                        return Task::none();
+                    }
                     assert_ne!(id, self.main, "remote window was never created");
                     window::raw_id::<Message>(id).map(move |raw| Message::Raw(id, raw))
                 }
+                Message::Latest(None) if self.drag_only && self.tick <= 2 => Task::none(),
                 Message::Latest(None) => panic!("daemon lost all windows"),
                 Message::Raw(id, raw) => {
                     if id == self.main {
@@ -95,10 +172,98 @@ mod windows {
                     Task::none()
                 }
                 Message::Tick => {
+                    if self.drag_only
+                        && self.tick == 2
+                        && !self.remote.is_some_and(|(_, raw)| backend::native_window(raw).is_some())
+                    {
+                        assert!(
+                            self.started.elapsed() < Duration::from_secs(10),
+                            "remote native window was not ready within 10 seconds"
+                        );
+                        return window::latest().map(Message::Latest);
+                    }
                     self.tick += 1;
-                    self.step()
+                    if self.drag_only { self.drag_tick() } else { self.step() }
+                }
+                Message::DragFinished(result) => {
+                    self.monitor.stop();
+                    self.drag.as_mut().unwrap().result = Some(result.expect("native drag worker failed"));
+                    Task::none()
                 }
             }
+        }
+
+        fn drag_tick(&mut self) -> Task<Message> {
+            match self.tick {
+                1 | 2 => self.step(),
+                3 => {
+                    let id = self.remote.unwrap().0;
+                    Task::batch([
+                        if self.drag_main_visible { Task::none() } else { window::minimize(self.main, true) },
+                        self.action(App::Playback(PlaybackMessage::Toggle)),
+                        if self.drag_display {
+                            self.action(App::Navigate(folia_ui::Page::NowPlaying))
+                        } else {
+                            Task::none()
+                        },
+                        self.remote(Remote::Event(
+                            id,
+                            iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                                position: iced::Point::new(300.0, 60.0),
+                            }),
+                            iced::event::Status::Ignored,
+                        )),
+                    ])
+                }
+                4 => {
+                    let native = backend::native_window(self.remote.unwrap().1).unwrap();
+                    self.drag = Some(Drag { move_events: 0, result: None });
+                    self.reset_measurement("remote-programmatic-drag");
+                    let (send, receive) = iced::futures::channel::oneshot::channel();
+                    std::thread::Builder::new()
+                        .name("remote-drag-probe".into())
+                        .spawn(move || {
+                            let _ = send.send(drag_window(native));
+                        })
+                        .unwrap();
+                    Task::perform(async move { receive.await.expect("drag worker stopped") }, Message::DragFinished)
+                }
+                11..=14 if self.drag.as_ref().is_some_and(|drag| drag.result.is_some()) => {
+                    self.measure_drag();
+                    self.drag = None;
+                    self.action(App::WindowClosing)
+                }
+                15.. => panic!("drag probe did not exit after flushing the last position"),
+                _ => Task::none(),
+            }
+        }
+
+        fn measure_drag(&mut self) {
+            let drag = self.drag.as_ref().unwrap();
+            let result = drag.result.as_ref().unwrap();
+            let history = self.monitor.history();
+            let points: Vec<_> = history.points.iter().skip(1).collect();
+            assert!(!points.is_empty(), "drag phase produced no resource samples");
+            assert!(result.commands > 0, "native moves were never requested");
+            assert!(!self.intervals.is_empty(), "remote stopped advancing while moving");
+            let latest = points.last().unwrap();
+            let native = backend::native_window(self.remote.unwrap().1).unwrap();
+            let position = native.outer_position().unwrap();
+            assert_eq!([position.x, position.y], result.position);
+            let report = json!({
+                "phase":"remote-programmatic-drag", "native_mouse_move_loop":false,
+                "main_window_visible":self.drag_main_visible,
+                "display_monet_scene":self.drag_display,
+                "duration_seconds":result.elapsed.as_secs_f64(), "move_commands":result.commands,
+                "requested_interval_ms":4, "readback_poll_interval_ms":1, "app_move_messages":drag.move_events,
+                "cpu_percent_all_cores":points.iter().map(|point|point.cpu_percent).sum::<f32>()/points.len() as f32,
+                "working_set_mb":latest.working_set_mb,"private_mb":latest.private_mb,
+                "frame_updates_per_second":self.intervals.len() as f64/result.elapsed.as_secs_f64(),
+                "frame_intervals":timings(&self.intervals),"worker_schedule_delay":timings(&result.schedule_ms),
+                "cross_thread_move_and_readback":timings(&result.response_ms), "final_position":result.position,
+            });
+            eprintln!("{report}");
+            self.reports.lock().unwrap().push(report);
         }
 
         fn measure(&mut self, name: &str) {
@@ -336,15 +501,24 @@ mod windows {
                 ..Default::default()
             })
             .unwrap();
+        let drag_only = std::env::var_os("FOLIA_REMOTE_DRAG_ONLY").is_some();
+        let drag_display = drag_only && std::env::var_os("FOLIA_REMOTE_DRAG_DISPLAY").is_some();
+        let mut appearance =
+            folia_store::AppearanceSettings { theme: folia_store::ThemeMode::Light, ..Default::default() };
+        if drag_display {
+            appearance.frame_rate = folia_store::FrameRate::Display;
+            appearance.visualizer = "monet".into();
+            appearance.visualizer_background_mode = Some("monet".into());
+        }
         let init = Init {
             storage: Default::default(),
             store: store.clone(),
             general: Default::default(),
-            graphics: folia_store::GraphicsSettings { background_throttling: true, ..Default::default() },
+            graphics: folia_store::GraphicsSettings { background_throttling: !drag_display, ..Default::default() },
             scene: Default::default(),
             system_reduced_motion: false,
             analysis_models: path.join("models"),
-            appearance: folia_store::AppearanceSettings { theme: folia_store::ThemeMode::Light, ..Default::default() },
+            appearance,
             theme: Default::default(),
             audio: Default::default(),
             playback: PlaybackSettings { volume: 0.0, repeat: Repeat::One, ..Default::default() },
@@ -367,6 +541,7 @@ mod windows {
         let images = shots.clone();
         let monitor_path = path.join("memory.log");
         let window_only = std::env::var_os("FOLIA_REMOTE_WINDOW_ONLY").is_some();
+        let drag_main_visible = std::env::var_os("FOLIA_REMOTE_DRAG_MAIN_VISIBLE").is_some();
         iced::daemon(
             move || {
                 let mut settings = backend::window_settings(iced::Size::new(1200.0, 800.0), folia_ui::MIN_WINDOW_SIZE);
@@ -380,6 +555,10 @@ mod windows {
                         main,
                         main_raw: None,
                         window_only,
+                        drag_only,
+                        drag_main_visible,
+                        drag_display,
+                        drag: None,
                         remote: None,
                         closed_raw: None,
                         monitor: MemoryMonitor::new(monitor_path.clone()),
@@ -405,14 +584,25 @@ mod windows {
         .subscription(Probe::subscription)
         .run()
         .unwrap();
-        assert_eq!(reports.lock().unwrap().len(), if window_only { 0 } else { 2 });
-        let screenshots = shots.lock().unwrap();
-        assert_eq!(screenshots.len(), 3);
-        assert_eq!(screenshots[0].rgba[(100 * 602 + 300) * 4 + 3], 255);
-        assert!(
-            (180..230).contains(&screenshots[2].rgba[(100 * 602 + 300) * 4 + 3]),
-            "transparent companion lost intermediate alpha"
+        assert_eq!(
+            reports.lock().unwrap().len(),
+            if drag_only {
+                1
+            } else if window_only {
+                0
+            } else {
+                2
+            }
         );
+        let screenshots = shots.lock().unwrap();
+        assert_eq!(screenshots.len(), if drag_only { 0 } else { 3 });
+        if !drag_only {
+            assert_eq!(screenshots[0].rgba[(100 * 602 + 300) * 4 + 3], 255);
+            assert!(
+                (180..230).contains(&screenshots[2].rgba[(100 * 602 + 300) * 4 + 3]),
+                "transparent companion lost intermediate alpha"
+            );
+        }
         if let Some(directory) = std::env::args_os().nth(1) {
             let directory = std::path::PathBuf::from(directory);
             std::fs::create_dir_all(&directory).unwrap();
@@ -432,11 +622,21 @@ mod windows {
                 .unwrap();
             }
         }
-        assert!(
-            store.load::<folia_store::RemoteSettings>().unwrap().appearance.background
-                == folia_store::RemoteBackground::Transparent
-        );
-        assert_eq!(store.load::<PlaybackSettings>().unwrap().volume, 0.0, "close lost the last remote volume change");
+        let remote = store.load::<folia_store::RemoteSettings>().unwrap();
+        if drag_only {
+            let expected: [i32; 2] =
+                serde_json::from_value(reports.lock().unwrap()[0]["final_position"].clone()).unwrap();
+            assert_eq!(remote.position, Some(expected), "close lost the final moved position");
+        } else {
+            assert_eq!(remote.appearance.background, folia_store::RemoteBackground::Transparent);
+        }
+        if !drag_only {
+            assert_eq!(
+                store.load::<PlaybackSettings>().unwrap().volume,
+                0.0,
+                "close lost the last remote volume change"
+            );
+        }
         // SAFETY: The event loop has ended. Windows releases any remaining helper-thread references at process exit.
         if unsafe { CloseDesktop(desktop) } == 0 {
             eprintln!("desktop cleanup deferred to process exit");

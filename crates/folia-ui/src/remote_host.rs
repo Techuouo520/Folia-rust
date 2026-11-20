@@ -47,11 +47,9 @@ impl Shell {
     }
 
     pub(crate) fn remote_events(&self) -> Subscription<Message> {
-        iced::event::listen_with(|event, status, id| Some((event, status, id))).with(self.remote.id).filter_map(
-            |(remote, (event, status, id))| {
-                (remote == Some(id)).then_some(Message::Remote(Remote::Event(id, event, status)))
-            },
-        )
+        self.remote
+            .id
+            .map_or_else(Subscription::none, |id| iced::advanced::subscription::from_recipe(remote::Events(id)))
     }
 
     pub(crate) fn remote_message(&mut self, message: Remote) -> Task<Message> {
@@ -120,7 +118,23 @@ impl Shell {
             Remote::Attached(id, _) => window::close(id),
             Remote::Event(id, event, status) if self.remote.id == Some(id) => self.remote_event(event, status),
             Remote::Event(..) => Task::none(),
+            Remote::PositionSettled(id) if self.remote.id == Some(id) => {
+                if self.remote.geometry_at.is_some() {
+                    return Task::none();
+                }
+                self.remember_remote_geometry();
+                self.remote.persist(&self.store)
+            }
+            Remote::PositionSettled(_) => Task::none(),
             Remote::Geometry(id, serial) if self.remote.id == Some(id) && serial == self.remote.geometry_serial => {
+                let Some(at) = self.remote.geometry_at else {
+                    return Task::none();
+                };
+                let remaining = remote::GEOMETRY_SETTLE.saturating_sub(at.elapsed());
+                if !remaining.is_zero() {
+                    return self.remote_geometry_wait(remaining);
+                }
+                self.remote.geometry_at = None;
                 self.remember_remote_geometry();
                 self.remote.persist(&self.store)
             }
@@ -683,10 +697,17 @@ impl Shell {
     }
 
     fn remote_geometry_timer(&mut self) -> Task<Message> {
+        if self.remote.geometry_at.replace(Instant::now()).is_some() {
+            return Task::none();
+        }
         self.remote.geometry_serial = self.remote.geometry_serial.wrapping_add(1);
+        self.remote_geometry_wait(remote::GEOMETRY_SETTLE)
+    }
+
+    fn remote_geometry_wait(&self, delay: Duration) -> Task<Message> {
         let serial = self.remote.geometry_serial;
         self.remote.id.map_or_else(Task::none, |id| {
-            Task::perform(async { tokio::time::sleep(Duration::from_millis(350)).await }, move |()| {
+            Task::perform(async move { tokio::time::sleep(delay).await }, move |()| {
                 Message::Remote(Remote::Geometry(id, serial))
             })
         })

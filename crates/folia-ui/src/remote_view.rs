@@ -2,7 +2,7 @@
 
 use folia_core::Repeat;
 use folia_store::RemoteBackground;
-use iced::widget::{button, canvas, column, container, image, mouse_area, row, slider, space, stack, tooltip};
+use iced::widget::{button, canvas, column, container, image, mouse_area, row, slider, space, stack};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 use lucide_static_svg::Icon;
 
@@ -70,35 +70,17 @@ impl Shell {
         if !state.settings.click_through {
             if !state.settings.appearance.hide_titlebar && lit > 0.01 {
                 let tools = row![
-                    self.remote_key(
-                        Icon::Settings,
-                        "remote.openSettings",
-                        Remote::OpenSettings,
-                        ink,
-                        (24.0, lit * 0.6),
-                        true
-                    ),
-                    self.remote_key(
-                        Icon::Palette,
-                        match state.settings.appearance.background {
-                            RemoteBackground::Default => "remote.backgroundDefault",
-                            RemoteBackground::Cover => "remote.backgroundCover",
-                            RemoteBackground::Transparent => "remote.backgroundTransparent",
-                        },
-                        Remote::Background,
-                        ink,
-                        (24.0, lit * 0.6),
-                        true
-                    ),
-                    self.remote_key(
+                    key(Icon::Settings, Message::Remote(Remote::OpenSettings), ink, 24.0, lit * 0.6, true),
+                    key(Icon::Palette, Message::Remote(Remote::Background), ink, 24.0, lit * 0.6, true),
+                    key(
                         if state.capabilities.pin && state.settings.always_on_top { Icon::Pin } else { Icon::PinOff },
-                        if state.capabilities.pin { "remote.pinToFront" } else { "remote.pinUnavailable" },
-                        Remote::Pin,
+                        Message::Remote(Remote::Pin),
                         ink,
-                        (24.0, lit * 0.6),
+                        24.0,
+                        lit * 0.6,
                         state.capabilities.pin
                     ),
-                    self.remote_key(Icon::X, "remote.close", Remote::Close, ink, (24.0, lit * 0.6), true),
+                    key(Icon::X, Message::Remote(Remote::Close), ink, 24.0, lit * 0.6, true),
                 ]
                 .spacing(2);
                 layers = layers.push(place(tools.into(), width - 122.0, top + 10.0, 102.0, 24.0));
@@ -166,40 +148,6 @@ impl Shell {
         container(layers).style(move |_| container::Style { text_color: Some(ink), ..Default::default() }).into()
     }
 
-    fn remote_key<'a>(
-        &'a self,
-        icon: Icon,
-        label: &str,
-        action: Remote,
-        ink: Color,
-        metrics: (f32, f32),
-        enabled: bool,
-    ) -> Element<'a, Message> {
-        let (side, opacity) = metrics;
-        let label = self.i18n.t(label).to_owned();
-        let control = key(icon, Message::Remote(action), ink, side, opacity, enabled);
-        let opacity = self.remote.opacity();
-        let surface = if self.remote.settings.appearance.background == RemoteBackground::Default
-            && self.appearance.theme == folia_store::ThemeMode::Light
-        {
-            Color::WHITE
-        } else {
-            Color::from_rgb8(36, 36, 40)
-        };
-        tooltip(
-            control,
-            container(typeface::text(label).size(11).color(ink)).padding(5).max_width(320),
-            tooltip::Position::Bottom,
-        )
-        .style(move |_| container::Style {
-            background: Some(fade(surface, opacity).into()),
-            text_color: Some(ink),
-            border: Border { radius: 6.0.into(), ..Default::default() },
-            ..Default::default()
-        })
-        .into()
-    }
-
     fn remote_transport(&self, ink: Color, opacity: f32) -> Element<'_, Message> {
         let enabled = self.playback.current().is_some();
         let queue = &self.playback.queue;
@@ -261,12 +209,12 @@ impl Shell {
         let like_ink = if self.song_liked() { Color::from_rgb8(255, 83, 119) } else { ink };
         let keys = row![
             hover(
-                self.remote_key(
+                key(
                     Icon::Heart,
-                    "remote.like",
-                    Remote::Like,
+                    Message::Remote(Remote::Like),
                     like_ink,
-                    (30.0, opacity * 0.7),
+                    30.0,
+                    opacity * 0.7,
                     enabled && self.panel_like_reason.is_none()
                 ),
                 crate::remote::Preview::Like
@@ -283,8 +231,8 @@ impl Shell {
                 opacity * 0.7,
                 enabled
             ),
-            self.remote_key(Icon::ListMusic, "remote.queue", Remote::Queue, ink, (30.0, opacity * 0.7), true),
-            self.remote_key(Icon::Ellipsis, "remote.more", Remote::More, ink, (30.0, opacity * 0.7), true),
+            key(Icon::ListMusic, Message::Remote(Remote::Queue), ink, 30.0, opacity * 0.7, true),
+            key(Icon::Ellipsis, Message::Remote(Remote::More), ink, 30.0, opacity * 0.7, true),
         ]
         .spacing(1);
         let time = format!(
@@ -425,8 +373,8 @@ impl Shell {
             .padding(8);
         let head = row![
             search,
-            self.remote_key(Icon::Shuffle, "remote.shuffle", Remote::Shuffle, ink, (30.0, 0.7), !self.playback.is_fm()),
-            self.remote_key(Icon::X, "remote.close", Remote::Queue, ink, (30.0, 0.7), true)
+            key(Icon::Shuffle, Message::Remote(Remote::Shuffle), ink, 30.0, 0.7, !self.playback.is_fm()),
+            key(Icon::X, Message::Remote(Remote::Queue), ink, 30.0, 0.7, true)
         ]
         .spacing(4);
         let fill = if light { Color::from_rgb8(248, 247, 244) } else { Color::from_rgba8(17, 17, 20, 0.97) };
@@ -456,7 +404,7 @@ impl Shell {
                 .padding([4, 6])
         };
         let tabs = row![
-            self.remote_key(Icon::ChevronLeft, "remote.back", Remote::More, ink, (20.0, 0.6), true),
+            key(Icon::ChevronLeft, Message::Remote(Remote::More), ink, 20.0, 0.6, true),
             tab_button("remote.tabMainWindow", Tab::Window),
             tab_button("remote.tabExport", Tab::Export)
         ]
@@ -518,7 +466,7 @@ impl Shell {
                     ),
                     space().width(Length::Fill),
                     switch("remote.rowSize", false, Remote::Tab(Tab::Size)),
-                    self.remote_key(Icon::ExternalLink, "remote.showMain", Remote::MainVisible, ink, (24.0, 0.7), true)
+                    key(Icon::ExternalLink, Message::Remote(Remote::MainVisible), ink, 24.0, 0.7, true)
                 ]
                 .spacing(4);
                 let second = row![
@@ -545,16 +493,16 @@ impl Shell {
                     typeface::text(self.i18n.t("remote.rowWindow")).size(11),
                     switch("remote.border", self.remote.main_border, Remote::MainBorder(!self.remote.main_border)),
                     switch("remote.through", self.remote.main_through, Remote::MainThrough(!self.remote.main_through)),
-                    self.remote_key(
+                    key(
                         Icon::Pin,
-                        if self.remote.capabilities.pin { "remote.pin" } else { "remote.pinUnavailable" },
-                        Remote::MainPin(!self.remote.main_pin),
+                        Message::Remote(Remote::MainPin(!self.remote.main_pin)),
                         ink,
-                        (24.0, if self.remote.main_pin { 1.0 } else { 0.5 }),
+                        24.0,
+                        if self.remote.main_pin { 1.0 } else { 0.5 },
                         self.remote.capabilities.pin
                     ),
                     space().width(Length::Fill),
-                    self.remote_key(Icon::Volume2, "remote.volume", Remote::Volume, ink, (24.0, 0.7), true)
+                    key(Icon::Volume2, Message::Remote(Remote::Volume), ink, 24.0, 0.7, true)
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center);

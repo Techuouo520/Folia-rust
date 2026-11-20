@@ -1,5 +1,6 @@
 // Configures alpha-capable window surfaces while reusing iced's renderer and presentation path.
 use iced_wgpu::graphics::{self, color, compositor};
+use std::sync::{Arc, Weak};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -13,7 +14,14 @@ pub(crate) enum Error {
     Format,
 }
 
-pub(crate) type Surface = Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError>;
+pub struct Surface {
+    pub(crate) raw: Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError>,
+    window: Weak<winit::window::Window>,
+    width: u32,
+    height: u32,
+    mailbox: bool,
+    present_mode: Option<wgpu::PresentMode>,
+}
 
 pub(crate) struct Compositor {
     instance: wgpu::Instance,
@@ -60,6 +68,12 @@ impl Compositor {
         tracing::info!(features = ?device.features(), limits = ?device.limits(), "graphics device capabilities selected");
         let quality_device = crate::quality::register_device(&adapter, &device, shell.clone());
         let engine = iced_wgpu::Engine::new(&adapter, device.clone(), queue, format, settings.antialiasing, shell);
+        crate::backend::configure_multi_window_mailbox(
+            cfg!(windows)
+                && adapter.get_info().backend == wgpu::Backend::Dx12
+                && capabilities.present_modes.contains(&wgpu::PresentMode::Mailbox)
+                && iced_wgpu::settings::present_mode_from_env().is_none(),
+        );
         Ok(Self { instance, adapter, device, _quality_device: quality_device, engine, settings, format, alpha })
     }
 
@@ -72,31 +86,59 @@ impl Compositor {
     }
 
     pub(crate) fn create_surface(&self, window: impl compositor::Window, width: u32, height: u32) -> Surface {
-        let mut surface = self.instance.create_surface(window).inspect_err(|err| {
+        let native = (&window as &dyn std::any::Any)
+            .downcast_ref::<Arc<winit::window::Window>>()
+            .map_or_else(Weak::new, Arc::downgrade);
+        let raw = self.instance.create_surface(window).inspect_err(|err| {
             tracing::error!(error = err as &dyn std::error::Error, "window surface creation failed");
         });
+        let mailbox = raw.as_ref().is_ok_and(|surface| {
+            surface.get_capabilities(&self.adapter).present_modes.contains(&wgpu::PresentMode::Mailbox)
+        });
+        if raw.is_ok() && !mailbox {
+            crate::backend::configure_multi_window_mailbox(false);
+        }
+        let mut surface = Surface { raw, window: native, width, height, mailbox, present_mode: None };
         self.configure_surface(&mut surface, width, height);
         surface
     }
 
     pub(crate) fn configure_surface(&self, surface: &mut Surface, width: u32, height: u32) {
+        surface.width = width;
+        surface.height = height;
         if width == 0 || height == 0 {
             return;
         }
-        if let Ok(surface) = surface {
-            surface.configure(
+        let present_mode = self.present_mode(surface);
+        if let Ok(raw) = &surface.raw {
+            raw.configure(
                 &self.device,
                 &wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     format: self.format,
                     width,
                     height,
-                    present_mode: self.settings.present_mode,
+                    present_mode,
                     alpha_mode: self.alpha,
                     view_formats: Vec::new(),
                     desired_maximum_frame_latency: 1,
                 },
             );
+            surface.present_mode = Some(present_mode);
+        }
+    }
+
+    pub(crate) fn sync_present_mode(&self, surface: &mut Surface) {
+        if surface.present_mode != Some(self.present_mode(surface)) {
+            self.configure_surface(surface, surface.width, surface.height);
+        }
+    }
+
+    fn present_mode(&self, surface: &Surface) -> wgpu::PresentMode {
+        if surface.mailbox && surface.window.strong_count() > 0 && crate::backend::multi_window_nonblocking() {
+            wgpu::PresentMode::Mailbox
+        } else {
+            self.settings.present_mode
         }
     }
 

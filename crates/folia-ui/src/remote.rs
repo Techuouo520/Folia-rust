@@ -11,6 +11,64 @@ use crate::motion::Tween;
 pub use crate::queue_island::Message as QueueMessage;
 pub use crate::remote_lyrics::{Rows as LyricRows, line_at, rows as lyric_rows};
 
+pub(crate) const GEOMETRY_SETTLE: Duration = Duration::from_millis(350);
+// Movement changes desktop placement, so only the settled position reaches the widget tree.
+pub(crate) struct Events(pub window::Id);
+
+impl iced::advanced::subscription::Recipe for Events {
+    type Output = crate::Message;
+
+    fn hash(&self, state: &mut iced::advanced::subscription::Hasher) {
+        use std::hash::Hash;
+        std::any::TypeId::of::<Self>().hash(state);
+        self.0.hash(state);
+    }
+
+    fn stream(
+        self: Box<Self>,
+        mut input: iced::advanced::subscription::EventStream,
+    ) -> iced::futures::stream::BoxStream<'static, Self::Output> {
+        use iced::advanced::subscription::Event;
+        use iced::futures::{SinkExt, StreamExt};
+        Box::pin(iced::stream::channel(16, async move |mut output| {
+            let timer = tokio::time::sleep(GEOMETRY_SETTLE);
+            tokio::pin!(timer);
+            let mut moving = false;
+            loop {
+                let event = tokio::select! {
+                    event = input.next() => match event {
+                        Some(event) => event,
+                        None => return,
+                    },
+                    () = &mut timer, if moving => {
+                        moving = false;
+                        if output.send(crate::Message::Remote(Message::PositionSettled(self.0))).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                let Event::Interaction { window, event, status } = event else { continue };
+                if window != self.0 {
+                    continue;
+                }
+                match event {
+                    iced::Event::Window(iced::window::Event::Moved(_)) => {
+                        timer.as_mut().reset(tokio::time::Instant::now() + GEOMETRY_SETTLE);
+                        moving = true;
+                    }
+                    iced::Event::Window(iced::window::Event::RedrawRequested(_)) => {}
+                    event => {
+                        if output.send(crate::Message::Remote(Message::Event(window, event, status))).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Open,
@@ -35,6 +93,7 @@ pub enum Message {
     Attached(window::Id, u64),
     Event(window::Id, iced::Event, iced::event::Status),
     Geometry(window::Id, u64),
+    PositionSettled(window::Id),
     Idle(window::Id, u64),
     #[cfg(windows)]
     PointerPoll(window::Id, u64),
@@ -194,6 +253,7 @@ pub(crate) struct State {
     pub close_application: bool,
     pub dirty: bool,
     pub geometry_serial: u64,
+    pub geometry_at: Option<Instant>,
     pub idle_serial: u64,
     #[cfg(windows)]
     pub pointer_serial: u64,
@@ -257,6 +317,7 @@ impl Default for State {
             close_application: false,
             dirty: false,
             geometry_serial: 0,
+            geometry_at: None,
             idle_serial: 0,
             #[cfg(windows)]
             pointer_serial: 0,
@@ -313,6 +374,7 @@ impl State {
     }
     pub fn reset_presentation(&mut self) {
         let now = Instant::now();
+        self.geometry_at = None;
         self.idle.snap(0.0, now);
         self.lit.snap(1.0, now);
         self.handoff.snap(1.0, now);

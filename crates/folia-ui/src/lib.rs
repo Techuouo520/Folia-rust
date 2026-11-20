@@ -3575,11 +3575,16 @@ impl Shell {
             };
             let frames = match fps {
                 Some(fps) => folia_render::frames_at(fps),
-                None => folia_render::window_frames(if folia_render::backend::window_hidden() {
-                    self.remote.id.or(self.window)
-                } else {
-                    self.window
-                }),
+                None => folia_render::backend::multi_window_refresh_rate().map_or_else(
+                    || {
+                        folia_render::window_frames(if folia_render::backend::window_hidden() {
+                            self.remote.id.or(self.window)
+                        } else {
+                            self.window
+                        })
+                    },
+                    folia_render::frames_at,
+                ),
             };
             parts.push(if visual { frames.map(|_| Message::VisualFrame) } else { frames.map(|_| Message::UiFrame) });
         } else if self.playback.is_playing() {

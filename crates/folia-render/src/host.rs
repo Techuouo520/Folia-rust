@@ -78,7 +78,8 @@ impl graphics::Compositor for Compositor {
         background: Color,
         before: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        let surface = surface.as_mut().map_err(|_| compositor::SurfaceError::Other)?;
+        self.0.sync_present_mode(surface);
+        let surface = surface.raw.as_mut().map_err(|_| compositor::SurfaceError::Other)?;
         iced_wgpu::window::compositor::present(&mut renderer.0, surface, viewport, background, before)
     }
     fn screenshot(&mut self, renderer: &mut Renderer, viewport: &graphics::Viewport, background: Color) -> Vec<u8> {

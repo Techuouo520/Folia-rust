@@ -161,6 +161,73 @@ async fn remote_queue_commands_resolve_stale_rows_and_leave_the_player_shared() 
     assert_eq!(saved.position, 42.0);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_move_bursts_settle_once_without_delaying_input_or_reusing_closed_windows() {
+    use iced::advanced::subscription::{Event, into_recipes};
+    use iced::futures::{StreamExt, stream};
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut shell, task) = Shell::new(super::player_fixture::init(temp.path()));
+    super::session::complete(&mut shell, task);
+    let id = open_remote(&mut shell);
+    let other = iced::window::Id::unique();
+    let interaction = |window, event| Event::Interaction { window, event, status: iced::event::Status::Ignored };
+    let released = iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left));
+    let moved = iced::Event::Window(iced::window::Event::Moved(Point::new(300.0, 200.0)));
+    let mut events: Vec<_> = (0..200)
+        .flat_map(|_| {
+            [
+                interaction(id, moved.clone()),
+                interaction(id, iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()))),
+                interaction(other, moved.clone()),
+            ]
+        })
+        .collect();
+    events.push(interaction(id, released.clone()));
+    let remote_messages = |subscription, events: Vec<Event>| {
+        let streams = into_recipes(subscription)
+            .into_iter()
+            .map(|recipe| recipe.stream(Box::pin(stream::iter(events.clone()).chain(stream::pending()))));
+        stream::select_all(streams)
+            .filter_map(
+                |message| async move { if let Message::Remote(message) = message { Some(message) } else { None } },
+            )
+            .boxed()
+    };
+    let mut messages = remote_messages(shell.subscription(), events);
+    let started = Instant::now();
+    let first = tokio::time::timeout(Duration::from_millis(250), messages.next())
+        .await
+        .expect("movement debounce delayed the release")
+        .unwrap();
+    assert!(
+        matches!(first, Remote::Event(window, iced::Event::Mouse(iced::mouse::Event::ButtonReleased(_)), _) if window == id),
+        "move/redraw flood reached Shell before release: {first:?}"
+    );
+    let settled = tokio::time::timeout(Duration::from_secs(2), messages.next()).await.unwrap().unwrap();
+    assert!(matches!(settled, Remote::PositionSettled(window) if window == id), "{settled:?}");
+    assert!(started.elapsed() >= Duration::from_millis(350), "position settled before the quiet interval");
+    assert!(tokio::time::timeout(Duration::from_millis(400), messages.next()).await.is_err());
+    drop(messages);
+
+    let close = shell.update(Message::Remote(Remote::Close));
+    super::session::complete(&mut shell, close);
+    let reopened = open_remote(&mut shell);
+    assert_ne!(id, reopened);
+    let late = shell.update(Message::Remote(Remote::PositionSettled(id)));
+    assert_eq!(late.units(), 0, "old window's settled position triggered a save");
+    let mut messages = remote_messages(
+        shell.subscription(),
+        vec![interaction(id, moved), interaction(id, released.clone()), interaction(reopened, released)],
+    );
+    let first = tokio::time::timeout(Duration::from_millis(250), messages.next()).await.unwrap().unwrap();
+    assert!(
+        matches!(first, Remote::Event(window, iced::Event::Mouse(iced::mouse::Event::ButtonReleased(_)), _) if window == reopened)
+    );
+    assert!(tokio::time::timeout(Duration::from_millis(400), messages.next()).await.is_err());
+}
+
 fn open_remote(shell: &mut Shell) -> iced::window::Id {
     use iced::futures::StreamExt;
     let task = shell.update(Message::Remote(Remote::Open));
@@ -238,6 +305,33 @@ fn remote_card_alpha_and_controls_route_without_dragging_or_closing_the_app() {
     assert_eq!(pixels[(100 * 602 + 300) * 4 + 3], 255, "default card is opaque");
     if let Some(path) = std::env::var_os("FOLIA_REMOTE_PREVIEW") {
         image::save_buffer(path, &pixels, 602, 184, image::ColorType::Rgba8).unwrap();
+    }
+    {
+        use iced::advanced::{Layout, Shell as EventShell, layout, widget::Tree};
+        let mut view = shell.view_window(id);
+        let mut tree = Tree::new(view.as_widget());
+        let viewport = Rectangle::with_size(Size::new(602.0, 184.0));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        for point in [Point::new(517.0, 26.0), Point::new(543.0, 155.0)] {
+            let mut messages = Vec::new();
+            view.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: point }),
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(point),
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut EventShell::new(&mut messages),
+                &viewport,
+            );
+            assert!(
+                view.as_widget_mut()
+                    .overlay(&mut tree, Layout::new(&node), &renderer, &viewport, iced::Vector::ZERO)
+                    .is_none(),
+                "remote hover created a text popup at {point:?}"
+            );
+        }
     }
     for (point, expected) in [
         (Point::new(517.0, 26.0), "background"),
