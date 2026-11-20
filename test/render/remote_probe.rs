@@ -213,7 +213,10 @@ mod windows {
                         iced::event::Status::Ignored,
                     ))
                 }
-                40 => window::screenshot(self.remote.unwrap().0).map(Message::Shot),
+                40 => {
+                    self.assert_compact_region();
+                    window::screenshot(self.remote.unwrap().0).map(Message::Shot)
+                }
                 41 => self.remote(Remote::Background),
                 42 => window::screenshot(self.remote.unwrap().0).map(Message::Shot),
                 43 => self.remote(Remote::Background),
@@ -239,6 +242,40 @@ mod windows {
             // SAFETY: Reads one style word from the live private-desktop companion window.
             let style = unsafe { GetWindowLongPtrW(handle.hwnd.get() as _, GWL_EXSTYLE) } as u32;
             assert_eq!(style & WS_EX_TRANSPARENT != 0, enabled);
+        }
+
+        fn assert_compact_region(&self) {
+            use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmGetWindowAttribute};
+            use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion};
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let native = backend::native_window(self.remote.unwrap().1).unwrap();
+            let RawWindowHandle::Win32(handle) = native.window_handle().unwrap().as_raw() else {
+                panic!("expected Win32")
+            };
+            let scale = native.scale_factor();
+            // SAFETY: The companion is live on this private desktop; the temporary region is owned here.
+            unsafe {
+                let mut corner = 0u32;
+                assert_eq!(
+                    DwmGetWindowAttribute(
+                        handle.hwnd.get() as _,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as _,
+                        (&mut corner as *mut u32).cast(),
+                        4
+                    ),
+                    0
+                );
+                assert_eq!(corner, 1, "DWM must not round the rectangular transparent host");
+                let region = CreateRectRgn(0, 0, 0, 0);
+                assert!(!region.is_null());
+                let kind = GetWindowRgn(handle.hwnd.get() as _, region);
+                let empty = PtInRegion(region, (20.0 * scale) as i32, (90.0 * scale) as i32);
+                let card = PtInRegion(region, (300.0 * scale) as i32, (90.0 * scale) as i32);
+                DeleteObject(region);
+                assert_ne!(kind, 0, "the real companion never received its native shape");
+                assert_eq!(empty, 0, "collapsed sleeve retained its native backing");
+                assert_ne!(card, 0, "native shape clipped the card");
+            }
         }
 
         fn subscription(&self) -> Subscription<Message> {
@@ -277,7 +314,7 @@ mod windows {
         std::fs::write(path.join("cover.jpg"), include_bytes!("../../assets/preview/placeholder_cover.jpg")).unwrap();
         std::fs::write(
             audio.with_extension("lrc"),
-            "[00:00.00]原生遥控器逐字与窗口回归\n[00:01.00]Shared playback, one queue\n",
+            "[00:00.00]<00:00.00>我<00:00.12>的<00:00.24>爱<00:00.36>守<00:00.48>护<00:00.60>你<00:00.72>不<00:00.84>放<00:00.96>开 <00:01.08>（<00:01.20>Cry<00:01.40>~<00:01.50>Cry<00:01.80>~）<00:02.00>\n",
         )
         .unwrap();
         store

@@ -131,6 +131,25 @@ pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
     window.set_cursor_hittest(!enabled).map_err(|error| error.to_string())
 }
 
+/// Keeps hover stable over transparent parts excluded from the native input region.
+#[cfg(windows)]
+pub fn pointer_in_window(window: &Window) -> Result<Option<Point>, crate::backend::NativeFrameError> {
+    crate::native_frame::pointer_in_window(window)
+}
+
+/// Companion cards draw their own rounded edges inside a fully transparent native frame.
+pub fn clear_system_frame(window: &Window) {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::{CornerPreference, WindowExtWindows};
+        window.set_undecorated_shadow(false);
+        window.set_corner_preference(CornerPreference::DoNotRound);
+        window.set_border_color(None);
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 /// Clips the companion hit area on Windows and X11; click-through remains authoritative.
 pub fn set_shape(window: &Window, regions: &[Rectangle], interactive: bool) -> Result<(), String> {
     #[cfg(windows)]

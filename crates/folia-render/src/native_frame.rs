@@ -24,6 +24,22 @@ const SUBCLASS_ID: usize = 0x464f_4c49;
 const DIRECT_COMPOSITION: usize = 1;
 const DRAG_PENDING: usize = 2;
 
+pub fn pointer_in_window(window: &winit::window::Window) -> Result<Option<iced::Point>, Error> {
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    let hwnd = owned_window(window)?;
+    let mut point = POINT::default();
+    let mut rect = RECT::default();
+    // SAFETY: These owner-thread APIs borrow a live HWND and write only the local records.
+    if unsafe {
+        GetCursorPos(&mut point) == 0 || ScreenToClient(hwnd, &mut point) == 0 || GetClientRect(hwnd, &mut rect) == 0
+    } {
+        return Err(Error::Pointer(std::io::Error::last_os_error()));
+    }
+    let scale = window.scale_factor() as f32;
+    Ok((point.x >= rect.left && point.y >= rect.top && point.x < rect.right && point.y < rect.bottom)
+        .then(|| iced::Point::new(point.x as f32 / scale, point.y as f32 / scale)))
+}
+
 pub fn monitor_work_area(bounds: iced::Rectangle) -> Option<iced::Rectangle> {
     let rect = RECT {
         left: bounds.x as i32,
@@ -123,6 +139,8 @@ pub enum Error {
     Backing(#[source] std::io::Error),
     #[error("native backdrop operation failed with HRESULT {0:#x}")]
     Backdrop(i32),
+    #[error("could not read the cursor relative to the window")]
+    Pointer(#[source] std::io::Error),
 }
 
 fn owned_window(window: &winit::window::Window) -> Result<HWND, Error> {

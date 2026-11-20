@@ -105,11 +105,13 @@ impl Shell {
             Remote::Attached(id, raw) if self.remote.id == Some(id) => {
                 self.remote.raw_id = Some(raw);
                 if let Some(window) = backend::native_window(raw) {
+                    desktop_window::clear_system_frame(&window);
                     let geometry = desktop_window::restore_geometry(&window, self.remote.settings.position);
                     self.remote.capabilities = geometry.capabilities;
                     let position = remote::restored_position(&self.remote.settings, &geometry);
                     desktop_window::place(&window, position, Size::from(self.remote.settings.size));
                     self.apply_remote_window();
+                    self.sync_remote_shape();
                     window.set_visible(true);
                     window.focus_window();
                 }
@@ -123,6 +125,16 @@ impl Shell {
                 self.remote.persist(&self.store)
             }
             Remote::Geometry(..) => Task::none(),
+            #[cfg(windows)]
+            Remote::PointerPoll(id, serial) => {
+                if self.remote.id == Some(id)
+                    && self.remote.pointer_serial == serial
+                    && !self.remote.settings.click_through
+                {
+                    return self.remote_pointer_left();
+                }
+                Task::none()
+            }
             Remote::Idle(id, serial) => {
                 if self.remote.id == Some(id)
                     && self.remote.idle_serial == serial
@@ -431,6 +443,7 @@ impl Shell {
         #[cfg(windows)]
         {
             settings.platform_specific.skip_taskbar = self.remote.settings.hide_taskbar_icon;
+            settings.platform_specific.corner_preference = window::settings::platform::CornerPreference::DoNotRound;
         }
         let (id, open) = window::open(settings);
         self.remote.id = Some(id);
@@ -490,16 +503,17 @@ impl Shell {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                 self.remote.pointer = Some(position);
                 self.remote.left_at = None;
+                #[cfg(windows)]
+                {
+                    self.remote.pointer_serial = self.remote.pointer_serial.wrapping_add(1);
+                }
                 if self.remote.held && self.remote.drag_from.is_some_and(|from| from.distance(position) >= 4.0) {
                     self.remote.drag_from = None;
                     return self.remote.id.map_or_else(Task::none, window::drag);
                 }
             }
             iced::Event::Mouse(iced::mouse::Event::CursorLeft) => {
-                self.remote.pointer = None;
-                self.remote.left_at = Some(Instant::now());
-                self.remote.frame(Instant::now());
-                return self.remote_idle_timer();
+                return self.remote_pointer_left();
             }
             iced::Event::Mouse(iced::mouse::Event::ButtonReleased(_)) => {
                 self.remote.held = false;
@@ -700,6 +714,37 @@ impl Shell {
         })
     }
 
+    fn remote_pointer_left(&mut self) -> Task<Message> {
+        #[cfg(windows)]
+        {
+            self.remote.pointer_serial = self.remote.pointer_serial.wrapping_add(1);
+        }
+        #[cfg(windows)]
+        if let Some(window) = self.remote.raw_id.and_then(backend::native_window) {
+            match desktop_window::pointer_in_window(&window) {
+                Ok(Some(position)) => {
+                    self.remote.pointer = Some(position);
+                    self.remote.left_at = None;
+                    self.remote.frame(Instant::now());
+                    let serial = self.remote.pointer_serial;
+                    return self.remote.id.map_or_else(Task::none, |id| {
+                        Task::perform(async { tokio::time::sleep(Duration::from_millis(80)).await }, move |()| {
+                            Message::Remote(Remote::PointerPoll(id, serial))
+                        })
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(error = &error as &dyn std::error::Error, "remote cursor query failed")
+                }
+            }
+        }
+        self.remote.pointer = None;
+        self.remote.left_at = Some(Instant::now());
+        self.remote.frame(Instant::now());
+        self.remote_idle_timer()
+    }
+
     fn remote_idle_timer(&mut self) -> Task<Message> {
         self.remote.idle_serial = self.remote.idle_serial.wrapping_add(1);
         let serial = self.remote.idle_serial;
@@ -879,8 +924,10 @@ impl Shell {
             return;
         };
         let idle = self.remote.idle.value(self.remote.frame_time);
-        let sleeve = if self.remote.settings.appearance.expand_cover { idle } else { 0.0 };
-        let left = (178.0 - 174.0 * sleeve).floor();
+        // The GPU clips the moving card; native regions only change at the animation boundaries.
+        let expanded = self.remote.settings.appearance.expand_cover
+            && (idle > 0.0 || self.remote.idle.running(self.remote.frame_time));
+        let left = if expanded { 4.0 } else { 178.0 };
         let [width, height] = self.remote.settings.size;
         let expansion = self.remote.expansion;
         let top = 4.0 + expansion.filter(|value| value.up).map_or(0.0, |value| value.height);

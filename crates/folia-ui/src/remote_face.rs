@@ -18,6 +18,111 @@ pub(crate) struct TextLayout {
     height: f32,
     large_lines: usize,
     segments: Vec<Segment>,
+    coverage: Vec<Rectangle>,
+    header: HeaderLayout,
+    outgoing_header: HeaderLayout,
+}
+
+#[derive(Default)]
+struct HeaderLayout {
+    title: HeaderText,
+    artist: HeaderText,
+}
+
+#[derive(Default)]
+struct HeaderText {
+    source: String,
+    font: Option<iced::Font>,
+    run: folia_render::text_run::Run,
+    ellipsis: f32,
+    limit: f32,
+    shown: String,
+}
+
+impl HeaderText {
+    fn prepare(&mut self, source: &str, bold: bool) {
+        let font = typeface::adapt(if bold { typeface::SEMIBOLD } else { typeface::SYSTEM });
+        if self.source == source && self.font == Some(font) {
+            return;
+        }
+        self.source = source.to_owned();
+        self.font = Some(font);
+        self.run = folia_render::text_run::Run::new(
+            source,
+            folia_render::text_run::Style {
+                font,
+                size: 11.5,
+                line_height: 22.0,
+                tracking: 0.0,
+                vertical: false,
+                upright: false,
+                width: None,
+            },
+        );
+        self.ellipsis = typeface::measure("…", 11.5, font, f32::INFINITY).width;
+        self.limit = -1.0;
+    }
+
+    fn fit(&mut self, limit: f32) -> f32 {
+        let limit = limit.max(0.0).floor();
+        if self.limit != limit {
+            self.limit = limit;
+            self.shown.clear();
+            if self.run.size.width <= limit {
+                self.shown.push_str(&self.source);
+            } else if limit >= self.ellipsis {
+                let end = self
+                    .source
+                    .char_indices()
+                    .zip(&self.run.clusters)
+                    .find(|(_, rect)| rect.x + rect.width > limit - self.ellipsis)
+                    .map_or(self.source.len(), |((byte, _), _)| byte);
+                self.shown.push_str(&self.source[..end]);
+                self.shown.push('…');
+            }
+        }
+        self.run.size.width.min(limit)
+    }
+}
+
+impl HeaderLayout {
+    fn draw(&mut self, frame: &mut canvas::Frame, texts: (&str, &str), bounds: Rectangle, ink: Color) {
+        self.title.prepare(texts.0, true);
+        self.artist.prepare(texts.1, false);
+        let artist_width = self.artist.fit(110.0_f32.min(bounds.width));
+        let gap = if artist_width > 0.0 { 8.0 } else { 0.0 };
+        let title_width = self.title.fit(bounds.width - artist_width - gap);
+        for (text, x, width, bold, opacity) in [
+            (&self.title.shown, bounds.x, title_width, true, 0.84),
+            (&self.artist.shown, bounds.x + title_width + gap, artist_width, false, 0.46),
+        ] {
+            let color = fade(ink, opacity);
+            frame.with_clip(Rectangle::new(Point::new(x, bounds.y), Size::new(width, 22.0)), |frame| {
+                if color.r > 0.9 && color.g > 0.9 && color.b > 0.9 {
+                    frame.fill_text(canvas::Text {
+                        content: text.clone(),
+                        position: Point::new(x, bounds.y + 1.0),
+                        max_width: f32::INFINITY,
+                        color: Color::from_rgba(0.0, 0.0, 0.0, (color.a * 2.0).min(0.45)),
+                        size: 11.5.into(),
+                        font: typeface::adapt(if bold { typeface::SEMIBOLD } else { typeface::SYSTEM }),
+                        line_height: iced::widget::text::LineHeight::Absolute(22.0.into()),
+                        ..typeface::canvas_defaults()
+                    });
+                }
+                frame.fill_text(canvas::Text {
+                    content: text.clone(),
+                    position: Point::new(x, bounds.y),
+                    max_width: f32::INFINITY,
+                    color,
+                    size: 11.5.into(),
+                    font: typeface::adapt(if bold { typeface::SEMIBOLD } else { typeface::SYSTEM }),
+                    line_height: iced::widget::text::LineHeight::Absolute(22.0.into()),
+                    ..typeface::canvas_defaults()
+                });
+            });
+        }
+    }
 }
 
 struct Segment {
@@ -93,6 +198,38 @@ impl TextLayout {
                 before += rect.width;
             }
         }
+        self.coverage.clear();
+        self.coverage.reserve(self.segments.len());
+    }
+
+    // Adjacent sung words share one clip instead of submitting the whole sentence for every word.
+    fn coverage(&mut self, time: f64) -> &[Rectangle] {
+        self.coverage.clear();
+        for segment in &self.segments {
+            let share = if segment.end > segment.start {
+                ((time - segment.start) / (segment.end - segment.start)).clamp(0.0, 1.0) as f32
+            } else {
+                f32::from(time >= segment.start)
+            };
+            let width = (segment.total * share - segment.before).clamp(0.0, segment.rect.width);
+            if width <= 0.0 {
+                continue;
+            }
+            let rect = Rectangle { width, ..segment.rect };
+            if let Some(previous) = self.coverage.last_mut()
+                && (previous.y - rect.y).abs() < 0.1
+                && (previous.height - rect.height).abs() < 0.1
+                && previous.x <= rect.x + rect.width + 0.01
+                && rect.x <= previous.x + previous.width + 0.01
+            {
+                let right = (previous.x + previous.width).max(rect.x + rect.width);
+                previous.x = previous.x.min(rect.x);
+                previous.width = right - previous.x;
+            } else {
+                self.coverage.push(rect);
+            }
+        }
+        &self.coverage
     }
 }
 
@@ -156,20 +293,29 @@ impl canvas::Program<Message> for Face<'_> {
         }
         if remote.sheet.is_none() {
             let incoming = remote.handoff.value(remote.frame_time);
+            let mut layout = state.borrow_mut();
             if let Some((track, _)) = &remote.outgoing {
                 let has_line = shell.remote_line().0.is_some();
                 let x = if has_line { 231.0 - 31.0 * sleeve } else { 272.0 - 72.0 * sleeve };
-                let y = top + if has_line { 11.0 } else { 38.0 };
                 let width = bounds.width - x - 26.0;
-                label(
-                    &mut frame,
-                    &track.title,
-                    Point::new(x, y),
-                    Size::new(width, 28.0),
-                    if has_line { 13.0 } else { 20.0 },
-                    fade(ink, 1.0 - incoming),
-                    !has_line,
-                );
+                if has_line {
+                    layout.outgoing_header.draw(
+                        &mut frame,
+                        (&track.title, track.artist.as_deref().unwrap_or_default()),
+                        Rectangle::new(Point::new(x, top + 11.0), Size::new(self.header_width(), 22.0)),
+                        fade(ink, 1.0 - incoming),
+                    );
+                } else {
+                    label(
+                        &mut frame,
+                        &track.title,
+                        Point::new(x, top + 38.0),
+                        Size::new(width, 28.0),
+                        20.0,
+                        fade(ink, 1.0 - incoming),
+                        true,
+                    );
+                }
                 if !has_line && let Some(artist) = &track.artist {
                     label(
                         &mut frame,
@@ -182,7 +328,7 @@ impl canvas::Program<Message> for Face<'_> {
                     );
                 }
             }
-            self.song(&mut frame, &mut state.borrow_mut(), fade(ink, incoming), top, idle, sleeve);
+            self.song(&mut frame, &mut layout, fade(ink, incoming), top, idle, sleeve);
         }
         if shell.playback.current().is_none() || remote.settings.click_through {
             let y = top + base - 58.0 + idle * 30.0;
@@ -196,6 +342,16 @@ impl canvas::Program<Message> for Face<'_> {
 }
 
 impl Face<'_> {
+    fn header_width(&self) -> f32 {
+        let remote = &self.0.remote;
+        remote.settings.size[0] - 602.0
+            + if remote.settings.appearance.hide_titlebar {
+                345.0
+            } else {
+                257.0 - 26.0 * remote.lit.value(remote.frame_time)
+            }
+    }
+
     fn song(&self, frame: &mut canvas::Frame, layout: &mut TextLayout, ink: Color, top: f32, idle: f32, sleeve: f32) {
         let shell = self.0;
         let (line, next, singing) = shell.remote_line();
@@ -219,21 +375,11 @@ impl Face<'_> {
             );
         }
         if let Some(line) = line {
-            let header = format!("{title} · {artist}");
-            let header_width = shell.remote.settings.size[0] - 602.0
-                + if shell.remote.settings.appearance.hide_titlebar {
-                    345.0
-                } else {
-                    257.0 - 26.0 * shell.remote.lit.value(shell.remote.frame_time)
-                };
-            label(
+            layout.header.draw(
                 frame,
-                &header,
-                Point::new(x, top + 11.0),
-                Size::new(header_width, 22.0),
-                13.0,
-                fade(ink, 0.7),
-                false,
+                (&title, track.and_then(|track| track.artist.as_deref()).unwrap_or_default()),
+                Rectangle::new(Point::new(x, top + 11.0), Size::new(self.header_width(), 22.0)),
+                ink,
             );
             let rows = remote_lyrics::rows(
                 &shell.remote.settings.appearance,
@@ -260,27 +406,13 @@ impl Face<'_> {
             );
             if rows.timed && !line.words.is_empty() {
                 let time = shell.remote.lyric.time;
-                for segment in &layout.segments {
-                    let share = if segment.end > segment.start {
-                        ((time - segment.start) / (segment.end - segment.start)).clamp(0.0, 1.0) as f32
-                    } else {
-                        f32::from(time >= segment.start)
-                    };
-                    let width = (segment.total * share - segment.before).clamp(0.0, segment.rect.width);
-                    if width <= 0.0 {
-                        continue;
-                    }
-                    let rect = Rectangle {
-                        x: 200.0 + segment.rect.x,
-                        y: y + segment.rect.y,
-                        width,
-                        height: segment.rect.height,
-                    };
+                for coverage in layout.coverage(time) {
+                    let rect = Rectangle { x: 200.0 + coverage.x, y: y + coverage.y, ..*coverage };
                     frame.with_clip(rect, |clip| {
                         clip.fill_text(canvas::Text {
                             content: rows.main.into(),
                             position: Point::new(200.0, y),
-                            max_width: layout.width,
+                            max_width: width,
                             color: fade(ink, sung),
                             size: size.into(),
                             font: typeface::adapt(typeface::SEMIBOLD),

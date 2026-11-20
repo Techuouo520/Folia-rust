@@ -36,6 +36,8 @@ pub enum Message {
     Event(window::Id, iced::Event, iced::event::Status),
     Geometry(window::Id, u64),
     Idle(window::Id, u64),
+    #[cfg(windows)]
+    PointerPoll(window::Id, u64),
     QueueFolded(window::Id, u64),
     QueueShift(window::Id, u64, bool),
     QueueHidden(window::Id, u64, bool),
@@ -193,6 +195,8 @@ pub(crate) struct State {
     pub dirty: bool,
     pub geometry_serial: u64,
     pub idle_serial: u64,
+    #[cfg(windows)]
+    pub pointer_serial: u64,
     pub queue_serial: u64,
     pub queue_target: bool,
     pub queue_reveal: Tween,
@@ -254,6 +258,8 @@ impl Default for State {
             dirty: false,
             geometry_serial: 0,
             idle_serial: 0,
+            #[cfg(windows)]
+            pointer_serial: 0,
             queue_serial: 0,
             queue_target: false,
             queue_reveal: Tween::new(0.0, 340.0, folia_visualizer::Ease::new(0.2, 0.8, 0.2, 1.0), now),
