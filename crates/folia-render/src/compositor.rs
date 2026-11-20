@@ -15,12 +15,21 @@ pub(crate) enum Error {
 }
 
 pub struct Surface {
-    pub(crate) raw: Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError>,
-    window: Weak<winit::window::Window>,
+    pub(crate) raw: Result<Arc<wgpu::Surface<'static>>, wgpu::CreateSurfaceError>,
+    pub(crate) window: Weak<winit::window::Window>,
     width: u32,
     height: u32,
     mailbox: bool,
     present_mode: Option<wgpu::PresentMode>,
+    configure_pending: bool,
+    pub(crate) presenter: Option<crate::presentation::Presenter>,
+    pub(crate) presenter_failed: bool,
+}
+
+impl Surface {
+    fn presenting(&self) -> bool {
+        self.presenter.as_ref().is_some_and(crate::presentation::Presenter::busy)
+    }
 }
 
 pub(crate) struct Compositor {
@@ -89,7 +98,7 @@ impl Compositor {
         let native = (&window as &dyn std::any::Any)
             .downcast_ref::<Arc<winit::window::Window>>()
             .map_or_else(Weak::new, Arc::downgrade);
-        let raw = self.instance.create_surface(window).inspect_err(|err| {
+        let raw = self.instance.create_surface(window).map(Arc::new).inspect_err(|err| {
             tracing::error!(error = err as &dyn std::error::Error, "window surface creation failed");
         });
         let mailbox = raw.as_ref().is_ok_and(|surface| {
@@ -98,7 +107,17 @@ impl Compositor {
         if raw.is_ok() && !mailbox {
             crate::backend::configure_multi_window_mailbox(false);
         }
-        let mut surface = Surface { raw, window: native, width, height, mailbox, present_mode: None };
+        let mut surface = Surface {
+            raw,
+            window: native,
+            width,
+            height,
+            mailbox,
+            present_mode: None,
+            configure_pending: true,
+            presenter: None,
+            presenter_failed: false,
+        };
         self.configure_surface(&mut surface, width, height);
         surface
     }
@@ -106,7 +125,8 @@ impl Compositor {
     pub(crate) fn configure_surface(&self, surface: &mut Surface, width: u32, height: u32) {
         surface.width = width;
         surface.height = height;
-        if width == 0 || height == 0 {
+        surface.configure_pending = true;
+        if width == 0 || height == 0 || surface.presenting() {
             return;
         }
         let present_mode = self.present_mode(surface);
@@ -125,11 +145,33 @@ impl Compositor {
                 },
             );
             surface.present_mode = Some(present_mode);
+            surface.configure_pending = false;
         }
     }
 
+    pub(crate) fn prepare_present(&self, surface: &mut Surface) -> bool {
+        if surface.presenting() || surface.width == 0 || surface.height == 0 {
+            return false;
+        }
+        if surface.mailbox && surface.window.strong_count() > 0 && crate::backend::multi_window_nonblocking() {
+            if surface.presenter.is_none() && !surface.presenter_failed && surface.raw.is_ok() {
+                match crate::presentation::Presenter::new() {
+                    Ok(presenter) => surface.presenter = Some(presenter),
+                    Err(error) => {
+                        surface.presenter_failed = true;
+                        tracing::error!(error = &error as &dyn std::error::Error, "native presentation worker failed");
+                    }
+                }
+            }
+        } else {
+            surface.presenter = None;
+        }
+        self.sync_present_mode(surface);
+        true
+    }
+
     pub(crate) fn sync_present_mode(&self, surface: &mut Surface) {
-        if surface.present_mode != Some(self.present_mode(surface)) {
+        if surface.configure_pending || surface.present_mode != Some(self.present_mode(surface)) {
             self.configure_surface(surface, surface.width, surface.height);
         }
     }

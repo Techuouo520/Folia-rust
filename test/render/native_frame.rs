@@ -306,8 +306,8 @@ fn companion_surface_lifetime(main: Arc<Window>, remote: Arc<Window>) {
         Some("wgpu"),
     ))
     .unwrap();
-    let main_surface = host.create_surface(main.clone(), 600, 400).unwrap();
-    let remote_surface = host.create_surface(remote.clone(), 602, 184).unwrap();
+    let main_surface = host.create_surface(main.clone(), 600, 400);
+    let remote_surface = host.create_surface(remote.clone(), 602, 184);
     let main_id = u64::from(main.id());
     let remote_id = u64::from(remote.id());
     assert!(folia_render::backend::native_window(main_id).is_some());
@@ -453,7 +453,7 @@ fn native_blur_roundtrip(window: Arc<Window>) {
         Some("wgpu"),
     ))
     .unwrap();
-    let _surface = compositor.create_surface(window.clone(), 600, 400).unwrap();
+    let _surface = compositor.create_surface(window.clone(), 600, 400);
     if !folia_render::backend::native_blur_supported() {
         eprintln!("native backdrop attributes are unavailable on this Windows version");
         return;

@@ -78,9 +78,38 @@ impl graphics::Compositor for Compositor {
         background: Color,
         before: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        self.0.sync_present_mode(surface);
-        let surface = surface.raw.as_mut().map_err(|_| compositor::SurfaceError::Other)?;
-        iced_wgpu::window::compositor::present(&mut renderer.0, surface, viewport, background, before)
+        // A frame already awaiting presentation keeps the swapchain busy, so this tick is skipped.
+        if !self.0.prepare_present(surface) {
+            return Ok(());
+        }
+        let native = surface.window.upgrade();
+        let raw = surface.raw.as_ref().map_err(|_| compositor::SurfaceError::Other)?.clone();
+        let frame = raw.get_current_texture().map_err(surface_error)?;
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let _submission = renderer.0.present(Some(background), frame.texture.format(), &view, viewport);
+        before();
+        let Some(presenter) = surface.presenter.take() else {
+            frame.present();
+            return Ok(());
+        };
+        let Some(window) = native else {
+            surface.presenter = Some(presenter);
+            frame.present();
+            return Ok(());
+        };
+        match presenter.submit(frame, raw, window) {
+            Ok(()) => surface.presenter = Some(presenter),
+            Err(crate::presentation::SubmitError::Busy(frame)) => {
+                surface.presenter = Some(presenter);
+                drop(frame);
+            }
+            Err(crate::presentation::SubmitError::Closed(frame)) => {
+                tracing::error!("window presentation worker stopped; restoring synchronous presentation");
+                surface.presenter_failed = true;
+                frame.present();
+            }
+        }
+        Ok(())
     }
     fn screenshot(&mut self, renderer: &mut Renderer, viewport: &graphics::Viewport, background: Color) -> Vec<u8> {
         renderer.0.screenshot(viewport, background)
@@ -168,5 +197,15 @@ impl renderer::Headless for Renderer {
     }
     fn screenshot(&mut self, size: Size<u32>, scale: f32, color: Color) -> Vec<u8> {
         self.0.screenshot(&graphics::Viewport::with_physical_size(size, scale), color)
+    }
+}
+
+fn surface_error(error: wgpu::SurfaceError) -> compositor::SurfaceError {
+    match error {
+        wgpu::SurfaceError::Timeout => compositor::SurfaceError::Timeout,
+        wgpu::SurfaceError::Outdated => compositor::SurfaceError::Outdated,
+        wgpu::SurfaceError::Lost => compositor::SurfaceError::Lost,
+        wgpu::SurfaceError::OutOfMemory => compositor::SurfaceError::OutOfMemory,
+        wgpu::SurfaceError::Other => compositor::SurfaceError::Other,
     }
 }
