@@ -321,6 +321,41 @@ fn no_kept_session_restores_nothing() {
     omni.forget_session("netease").unwrap();
 }
 
+#[cfg(feature = "live")]
+#[test]
+#[ignore = "uses the system keyring with a unique test service"]
+fn session_migration_preserves_other_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = format!("folia-test-{}", temp.path().file_name().unwrap().to_string_lossy());
+    let omni = Omni::new(temp.path().into(), service.clone()).unwrap();
+    let legacy = keyring::Entry::new(&service, "netease-session").unwrap();
+    let vault = keyring::Entry::new(&service, "accounts-vault").unwrap();
+    let saved = r#"{"device_id":"fixture","music_u":"test"}"#;
+    legacy.set_password(saved).unwrap();
+    if cfg!(target_os = "macos") {
+        vault.set_password("{}").unwrap();
+        assert!(matches!(omni.restore_session("netease"), Err(OmniError::SessionVault)));
+        assert!(matches!(omni.forget_session("netease"), Err(OmniError::SessionVault)));
+        assert_eq!(vault.get_password().unwrap(), "{}");
+        assert_eq!(legacy.get_password().unwrap(), saved);
+    }
+    vault.set_password(r#"{"entries":{"qq":"sentinel"}}"#).unwrap();
+    assert!(omni.restore_session("netease").unwrap());
+    let stored = || serde_json::from_str::<serde_json::Value>(&vault.get_password().unwrap()).unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(matches!(legacy.get_password(), Err(keyring::Error::NoEntry)));
+        assert_eq!(stored()["entries"]["netease"], saved);
+    } else {
+        assert_eq!(legacy.get_password().unwrap(), saved);
+        assert!(stored()["entries"].get("netease").is_none());
+    }
+    omni.save_session("netease").unwrap();
+    omni.forget_session("netease").unwrap();
+    assert!(!omni.restore_session("netease").unwrap());
+    assert_eq!(stored(), serde_json::json!({"entries": {"qq": "sentinel"}}));
+    vault.delete_credential().unwrap();
+}
+
 // Search, download and lyrics on every platform without signing in; prints what each step returned.
 #[cfg(feature = "live")]
 #[tokio::test]
