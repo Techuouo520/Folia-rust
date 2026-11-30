@@ -61,6 +61,8 @@ libloading = "0.9.1"
 lucide-static-svg = "1.65.0"
 md-5 = "=0.10.6"
 num-bigint = "=0.4.8"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
 open = "=5.3.2"
 qrcode = { version = "=0.14.1", default-features = false }
 quick-xml = "0.42.0"

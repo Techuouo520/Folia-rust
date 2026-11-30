@@ -232,6 +232,8 @@ pub enum Message {
     Storage(storage::Message),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Media(folia_media::Command),
+    #[cfg(target_os = "macos")]
+    MinimizeWindow(iced::window::Id),
     BackgroundPainted(u64, Option<iced::widget::image::Handle>),
     BackgroundPicked(Option<std::path::PathBuf>),
     BackgroundLoaded(u64, std::path::PathBuf, Result<std::sync::Arc<image::RgbaImage>, String>),
@@ -1617,6 +1619,8 @@ impl Shell {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Message::Media(command) => self.media_command(command),
+            #[cfg(target_os = "macos")]
+            Message::MinimizeWindow(id) => iced::window::minimize(id, true),
             Message::UiFrame => {
                 let playback = if self.playback.is_playing() {
                     self.handle(Message::Playback(playback::Message::Tick))
@@ -3401,6 +3405,8 @@ impl Shell {
             self.main_events(chrome_pointer),
             self.main_events(developer_key),
             self.main_events(remote_keys),
+            #[cfg(target_os = "macos")]
+            iced::event::listen_with(macos_window_key),
         ];
         #[cfg(target_os = "linux")]
         if !self.closing {
@@ -5334,6 +5340,26 @@ fn developer_key(event: iced::Event, _status: iced::event::Status, _id: iced::wi
     match text.to_lowercase().as_str() {
         "d" => Some(Message::Developer(developer::Message::ChordLog)),
         "m" => Some(Message::Developer(developer::Message::ChordMemory)),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_window_key(event: iced::Event, status: iced::event::Status, id: iced::window::Id) -> Option<Message> {
+    use iced::keyboard::{Event::KeyPressed, Key, Modifiers};
+
+    let iced::Event::Keyboard(KeyPressed {
+        key: Key::Character(key), modifiers: Modifiers::LOGO, repeat: false, ..
+    }) = event
+    else {
+        return None;
+    };
+    if status == iced::event::Status::Captured {
+        return None;
+    }
+    match key.as_str() {
+        "w" => Some(Message::MinimizeWindow(id)),
+        "q" => Some(Message::WindowClosing),
         _ => None,
     }
 }

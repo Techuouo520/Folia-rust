@@ -141,7 +141,13 @@ fn main() -> anyhow::Result<()> {
             let (shell, task) = Shell::boot(init.clone(), settings.clone());
             (Desktop { shell: Box::new(shell) }, task)
         },
-        |desktop: &mut Desktop, message| desktop.shell.update(message),
+        |desktop: &mut Desktop, message| {
+            #[cfg(target_os = "macos")]
+            if matches!(message, folia_ui::Message::WindowReady(Some(_))) {
+                release_quit_shortcut();
+            }
+            desktop.shell.update(message)
+        },
         host_view,
     )
     .default_font(interface_font)
@@ -165,6 +171,29 @@ fn main() -> anyhow::Result<()> {
     }
     log.sync();
     Ok(())
+}
+
+// Let iced deliver Command-Q to the shell after winit has installed its native application menu.
+#[cfg(target_os = "macos")]
+fn release_quit_shortcut() {
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::{MainThreadMarker, ns_string};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        tracing::error!("cannot configure the quit shortcut outside the main thread");
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(menu) = app.mainMenu().and_then(|bar| bar.itemAtIndex(0)).and_then(|item| item.submenu()) else {
+        return;
+    };
+    for item in (0..menu.numberOfItems()).filter_map(|index| menu.itemAtIndex(index)) {
+        if item.action().is_some_and(|action| action.name() == c"terminate:")
+            && *item.keyEquivalent() == *ns_string!("q")
+        {
+            item.setKeyEquivalent(ns_string!(""));
+        }
+    }
 }
 
 fn host_view(
