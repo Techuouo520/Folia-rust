@@ -8,6 +8,7 @@ publish.workspace = true
 path = "lib.rs"
 
 [dependencies]
+keyring = { workspace = true, optional = true }
 folia-core.workspace = true
 folia-omni.workspace = true
 folia-store.workspace = true
@@ -22,4 +23,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 
 [features]
 # Explicit real-service checks, excluded from the default test binary.
-live = []
+live = ["dep:keyring"]
