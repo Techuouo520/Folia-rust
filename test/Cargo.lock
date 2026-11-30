@@ -6788,6 +6788,7 @@ dependencies = [
  "folia-player",
  "folia-store",
  "image",
+ "keyring",
  "reqwest 0.13.5",
  "rqrr",
  "serde_json",

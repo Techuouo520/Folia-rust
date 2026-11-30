@@ -77,6 +77,8 @@ pub enum OmniError {
     QrImage(String),
     #[error("system keyring refused")]
     Keyring(#[from] keyring::Error),
+    #[error("invalid session vault data")]
+    SessionVault,
     #[error("cannot write {path}")]
     Io {
         path: PathBuf,
