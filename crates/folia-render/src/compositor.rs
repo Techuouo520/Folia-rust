@@ -19,7 +19,7 @@ pub struct Surface {
     pub(crate) window: Weak<winit::window::Window>,
     width: u32,
     height: u32,
-    mailbox: bool,
+    nonblocking_mode: Option<wgpu::PresentMode>,
     present_mode: Option<wgpu::PresentMode>,
     configure_pending: bool,
     pub(crate) presenter: Option<crate::presentation::Presenter>,
@@ -77,12 +77,11 @@ impl Compositor {
         tracing::info!(features = ?device.features(), limits = ?device.limits(), "graphics device capabilities selected");
         let quality_device = crate::quality::register_device(&adapter, &device, shell.clone());
         let engine = iced_wgpu::Engine::new(&adapter, device.clone(), queue, format, settings.antialiasing, shell);
-        crate::backend::configure_multi_window_mailbox(
-            cfg!(windows)
-                && adapter.get_info().backend == wgpu::Backend::Dx12
-                && capabilities.present_modes.contains(&wgpu::PresentMode::Mailbox)
-                && iced_wgpu::settings::present_mode_from_env().is_none(),
-        );
+        let info = adapter.get_info();
+        let nonblocking_mode =
+            crate::backend::nonblocking_present_mode(cfg!(windows), info.backend, &capabilities.present_modes);
+        let nonblocking = nonblocking_mode.is_some() && iced_wgpu::settings::present_mode_from_env().is_none();
+        crate::backend::configure_multi_window_mailbox(nonblocking);
         Ok(Self { instance, adapter, device, _quality_device: quality_device, engine, settings, format, alpha })
     }
 
@@ -101,10 +100,15 @@ impl Compositor {
         let raw = self.instance.create_surface(window).map(Arc::new).inspect_err(|err| {
             tracing::error!(error = err as &dyn std::error::Error, "window surface creation failed");
         });
-        let mailbox = raw.as_ref().is_ok_and(|surface| {
-            surface.get_capabilities(&self.adapter).present_modes.contains(&wgpu::PresentMode::Mailbox)
+        let backend = self.adapter.get_info().backend;
+        let nonblocking_mode = raw.as_ref().ok().and_then(|surface| {
+            crate::backend::nonblocking_present_mode(
+                cfg!(windows),
+                backend,
+                &surface.get_capabilities(&self.adapter).present_modes,
+            )
         });
-        if raw.is_ok() && !mailbox {
+        if raw.is_ok() && nonblocking_mode.is_none() {
             crate::backend::configure_multi_window_mailbox(false);
         }
         let mut surface = Surface {
@@ -112,7 +116,7 @@ impl Compositor {
             window: native,
             width,
             height,
-            mailbox,
+            nonblocking_mode,
             present_mode: None,
             configure_pending: true,
             presenter: None,
@@ -153,7 +157,10 @@ impl Compositor {
         if surface.presenting() || surface.width == 0 || surface.height == 0 {
             return false;
         }
-        if surface.mailbox && surface.window.strong_count() > 0 && crate::backend::multi_window_nonblocking() {
+        if surface.nonblocking_mode.is_some()
+            && surface.window.strong_count() > 0
+            && crate::backend::multi_window_nonblocking()
+        {
             if surface.presenter.is_none() && !surface.presenter_failed && surface.raw.is_ok() {
                 match crate::presentation::Presenter::new() {
                     Ok(presenter) => surface.presenter = Some(presenter),
@@ -177,8 +184,11 @@ impl Compositor {
     }
 
     fn present_mode(&self, surface: &Surface) -> wgpu::PresentMode {
-        if surface.mailbox && surface.window.strong_count() > 0 && crate::backend::multi_window_nonblocking() {
-            wgpu::PresentMode::Mailbox
+        if let Some(mode) = surface.nonblocking_mode
+            && surface.window.strong_count() > 0
+            && crate::backend::multi_window_nonblocking()
+        {
+            mode
         } else {
             self.settings.present_mode
         }

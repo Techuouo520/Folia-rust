@@ -585,10 +585,7 @@ mod windows {
             storage: Default::default(),
             store: store.clone(),
             general: Default::default(),
-            graphics: folia_store::GraphicsSettings {
-                background_throttling: !drag_display,
-                ..Default::default()
-            },
+            graphics: folia_store::GraphicsSettings { background_throttling: !drag_display, ..Default::default() },
             scene: Default::default(),
             system_reduced_motion: false,
             analysis_models: path.join("models"),

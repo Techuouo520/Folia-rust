@@ -18,13 +18,23 @@ pub fn frames_at(fps: u32) -> iced::Subscription<Instant> {
         let interval = Duration::from_secs_f64(1.0 / f64::from(*fps));
         let (mut sender, receiver) = iced::futures::channel::mpsc::channel(0);
         let worker = std::thread::Builder::new().name("folia-frames".into()).spawn(move || {
+            // Sleeping for one interval overshoots by a fixed cost on Windows, so the loop targets
+            // absolute deadlines instead: the average rate stays at the requested cap.
+            let mut due = Instant::now() + interval;
             while !sender.is_closed() {
-                // Rust uses a high-resolution waitable timer on supported Windows hosts.
-                std::thread::sleep(interval);
-                if let Err(error) = sender.try_send(Instant::now())
-                    && error.is_disconnected()
-                {
-                    break;
+                let now = Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
+                }
+                match sender.try_send(Instant::now()) {
+                    Ok(()) => due += interval,
+                    Err(error) if error.is_disconnected() => break,
+                    // A busy UI takes no frame; wait for the next deadline instead of bursting.
+                    Err(_) => due = Instant::now() + interval,
+                }
+                let now = Instant::now();
+                if now.saturating_duration_since(due) >= interval {
+                    due = now + interval;
                 }
             }
         });

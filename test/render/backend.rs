@@ -10,13 +10,53 @@ fn backend_order_and_environment_override() {
     assert!(!settings.decorations);
     #[cfg(windows)]
     assert!(!settings.platform_specific.undecorated_shadow, "DWM's non-client shadow makes transparent playback white");
-    assert_eq!(backend::candidates(true, None), [wgpu::Backends::DX12, wgpu::Backends::VULKAN]);
+    assert_eq!(backend::candidates(true, None), [wgpu::Backends::VULKAN, wgpu::Backends::DX12]);
     assert_eq!(backend::candidates(true, Some("vulkan")), [wgpu::Backends::VULKAN]);
     assert_eq!(backend::candidates(true, Some("dx12")), [wgpu::Backends::DX12]);
     assert_eq!(backend::candidates(true, Some("gl")), [wgpu::Backends::GL]);
     assert_eq!(backend::candidates(true, Some("")), [wgpu::Backends::empty()]);
     assert_eq!(backend::candidates(true, Some("dx12,vulkan")), [wgpu::Backends::DX12 | wgpu::Backends::VULKAN]);
     assert!(!backend::candidates(false, None)[0].contains(wgpu::Backends::GL));
+    assert_eq!(
+        backend::nonblocking_present_mode(
+            true,
+            wgpu::Backend::Vulkan,
+            &[wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo]
+        ),
+        Some(wgpu::PresentMode::Immediate)
+    );
+    assert_eq!(
+        backend::nonblocking_present_mode(
+            true,
+            wgpu::Backend::Vulkan,
+            &[wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo]
+        ),
+        Some(wgpu::PresentMode::Mailbox)
+    );
+    assert_eq!(
+        backend::nonblocking_present_mode(
+            true,
+            wgpu::Backend::Dx12,
+            &[wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo]
+        ),
+        None
+    );
+    assert_eq!(
+        backend::nonblocking_present_mode(
+            true,
+            wgpu::Backend::Dx12,
+            &[wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo]
+        ),
+        Some(wgpu::PresentMode::Mailbox)
+    );
+    assert_eq!(
+        backend::nonblocking_present_mode(
+            false,
+            wgpu::Backend::Vulkan,
+            &[wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate]
+        ),
+        None
+    );
 }
 
 #[test]
@@ -31,8 +71,8 @@ fn backend_devices() {
         let (adapter, device, _) = pollster::block_on(backend::device()).unwrap();
         let info = adapter.get_info();
         let expected = match std::env::var("WGPU_BACKEND").as_deref() {
-            Ok("vulkan") => wgpu::Backend::Vulkan,
-            _ => wgpu::Backend::Dx12,
+            Ok("dx12") => wgpu::Backend::Dx12,
+            _ => wgpu::Backend::Vulkan,
         };
         if cfg!(windows) {
             assert_eq!(info.backend, expected);

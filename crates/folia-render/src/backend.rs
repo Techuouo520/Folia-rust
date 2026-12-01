@@ -10,8 +10,29 @@ pub use wgpu::PowerPreference;
 pub fn candidates(windows: bool, requested: Option<&str>) -> Vec<Backends> {
     match requested {
         Some(value) => vec![Backends::from_comma_list(value)],
-        None if windows => vec![Backends::DX12, Backends::VULKAN],
+        // Vulkan keeps large DirectComposition-free windows presenting on Windows hosts whose DX12
+        // composition path stalls when a second transparent window is visible.
+        None if windows => vec![Backends::VULKAN, Backends::DX12],
         None => vec![Backends::PRIMARY],
+    }
+}
+
+/// Selects a nonblocking multi-window presentation mode on Windows.
+pub fn nonblocking_present_mode(
+    windows: bool,
+    backend: wgpu::Backend,
+    modes: &[wgpu::PresentMode],
+) -> Option<wgpu::PresentMode> {
+    if !windows {
+        return None;
+    }
+    match backend {
+        wgpu::Backend::Dx12 => modes.contains(&wgpu::PresentMode::Mailbox).then_some(wgpu::PresentMode::Mailbox),
+        // Windowed Vulkan on Windows composites through DWM; Immediate avoids FIFO starvation when Mailbox is absent.
+        wgpu::Backend::Vulkan => {
+            [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate].into_iter().find(|mode| modes.contains(mode))
+        }
+        _ => None,
     }
 }
 
