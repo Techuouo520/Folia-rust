@@ -114,6 +114,11 @@ lto = true
 codegen-units = 1
 strip = true
 
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
 # Coverage gamma for dark text in web color mode; see crates/cryoglyph/PATCH.md.
 [patch.crates-io]
 cryoglyph = { path = "crates/cryoglyph" }
