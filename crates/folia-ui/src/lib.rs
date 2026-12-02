@@ -2910,8 +2910,9 @@ impl Shell {
                 };
                 // Keep the wall in the same child slot when panning moves the transparent seam offscreen.
                 let surface = stack![background, wall].into();
-                let capture =
-                    (backdrop && self.home.tools(now) > 0.0).then_some(folia_render::quality::WallLayer::GlassSource);
+                // Solid walls already feed Backdrop::new(scene); only translucent walls need offscreen capture.
+                let capture = (self.appearance.wall.look != folia_store::WallLook::Solid && self.home.tools(now) > 0.0)
+                    .then_some(folia_render::quality::WallLayer::GlassSource);
                 folia_render::quality::wall_layer(
                     surface,
                     capture,
