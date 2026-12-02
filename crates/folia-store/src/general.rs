@@ -25,6 +25,9 @@ pub struct GeneralSettings {
     /// Checks for desktop updates automatically after startup when enabled.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Which signed release host desktop update checks query.
+    #[serde(default)]
+    pub update_source: UpdateSource,
     /// Version skipped by the user for automatic update prompts.
     pub skipped_update_version: Option<String>,
     /// Unix timestamp in seconds of the most recent automatic update check.
@@ -40,10 +43,20 @@ impl Default for GeneralSettings {
             wall_tools_queue_island_open: false,
             wall_randomize_on_entry: false,
             auto_check_updates: true,
+            update_source: UpdateSource::default(),
             skipped_update_version: None,
             last_update_check: None,
         }
     }
+}
+
+/// Signed release host used for desktop update checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateSource {
+    #[default]
+    Official,
+    Github,
 }
 
 /// The home page's first-level tabs; the original starts on the playlists.

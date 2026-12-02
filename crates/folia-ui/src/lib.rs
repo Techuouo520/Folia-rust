@@ -3162,6 +3162,7 @@ impl Shell {
                 memory_log_path: self.memory_monitor.log_path(),
                 updater: &self.updater,
                 auto_check_updates: self.general.auto_check_updates,
+                update_source: self.general.update_source,
             };
             frame = frame.push(window.view(&self.i18n, &self.theme, daylight, self.window_size, values));
         }
@@ -3627,12 +3628,12 @@ impl Shell {
                     return Task::none();
                 }
                 let generation = self.updater.next_generation();
-                updater::check_task(generation, false)
+                updater::check_task(generation, false, self.general.update_source)
             }
             Msg::Check => {
                 let generation = self.updater.next_generation();
                 self.updater.status = Status::Checking;
-                updater::check_task(generation, true)
+                updater::check_task(generation, true, self.general.update_source)
             }
             Msg::Checked(generation, manual, result) => {
                 if generation != self.updater.current_generation() {
@@ -3730,6 +3731,16 @@ impl Shell {
             }
             Msg::SetAutoCheck(enabled) => {
                 self.general.auto_check_updates = enabled;
+                save(&self.store, &self.general)
+            }
+            Msg::SetSource(source) => {
+                if self.general.update_source == source {
+                    return Task::none();
+                }
+                self.general.update_source = source;
+                if matches!(self.updater.status, Status::UpToDate | Status::Available(_) | Status::Error(_)) {
+                    self.updater.status = Status::Idle;
+                }
                 save(&self.store, &self.general)
             }
         }

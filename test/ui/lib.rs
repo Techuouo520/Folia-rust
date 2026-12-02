@@ -363,4 +363,6 @@ fn updater_semver_throttle_and_manifest_signature() {
     assert!(updater::verify_manifest_signature(b"", valid_sig, &pub_key).is_ok());
     assert!(updater::verify_manifest_signature(b"tampered", valid_sig, &pub_key).is_err());
     assert_eq!(updater::sha256_hex(b"folia"), "6714c28bf5b8105e75da007bb8bb3947b7df5ca4048b7de0f8eea064f00fffc4");
+    assert_eq!(updater::manifest_url_for(folia_store::UpdateSource::Official), updater::DEFAULT_MANIFEST_URL);
+    assert_eq!(updater::manifest_url_for(folia_store::UpdateSource::Github), updater::GITHUB_MANIFEST_URL);
 }

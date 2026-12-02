@@ -187,6 +187,7 @@ const OPTIONS: &[(Section, GroupDef, &str)] = &[
     (Section::Developer, DEVELOPER, "options.memoryMonitor"),
     (Section::Developer, DEVELOPER, "options.memoryMonitorInterval"),
     (Section::About, ABOUT, "options.checkUpdates"),
+    (Section::About, ABOUT, "options.updateSource"),
     (Section::About, ABOUT, "options.autoCheckUpdates"),
     (Section::About, ABOUT_CREDITS, "options.aboutAuthor"),
     (Section::About, ABOUT_CREDITS, "options.aboutUpstream"),
@@ -261,6 +262,7 @@ pub struct Values<'a> {
     pub memory_log_path: &'a std::path::Path,
     pub updater: &'a crate::updater::Updater,
     pub auto_check_updates: bool,
+    pub update_source: folia_store::UpdateSource,
 }
 
 pub struct Settings {
@@ -1172,7 +1174,13 @@ impl Settings {
                 values.runtime_log,
                 values.memory_log_path,
             ),
-            Section::About => crate::updater::settings_groups(i18n, tokens, values.updater, values.auto_check_updates),
+            Section::About => crate::updater::settings_groups(
+                i18n,
+                tokens,
+                values.updater,
+                values.auto_check_updates,
+                values.update_source,
+            ),
         }
     }
 }

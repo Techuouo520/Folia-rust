@@ -78,9 +78,11 @@ rubato = "5.0.1"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["util", "deflate"] }
 symphonia = { version = "0.6.1", features = ["all"] }
 sys-locale = "0.3.2"
 sysinfo = { version = "=0.36.1", default-features = false, features = ["system"] }
+tar = { version = "0.4.46", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["sync", "rt", "time", "net", "macros"] }
 url = "2.5.8"
@@ -92,6 +94,7 @@ walkdir = "2.5.0"
 winresource = { version = "0.1.34", default-features = false }
 winit = "=0.30.13"
 x11rb = "0.13.2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 zhconv = "0.4.2"
 

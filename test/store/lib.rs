@@ -139,6 +139,7 @@ fn save_then_load() {
         wall_tools_queue_island_open: false,
         wall_randomize_on_entry: true,
         auto_check_updates: true,
+        update_source: folia_store::UpdateSource::Official,
         skipped_update_version: None,
         last_update_check: None,
     };
@@ -149,7 +150,7 @@ fn save_then_load() {
     let text = fs::read_to_string(dir.path().join("nested/general.toml")).unwrap();
     assert_eq!(
         text,
-        "schema_version = 2\nlanguage = \"vi\"\nhome_tab = \"radio\"\nwall_tools_queue_island_open = false\nwall_randomize_on_entry = true\nauto_check_updates = true\n"
+        "schema_version = 2\nlanguage = \"vi\"\nhome_tab = \"radio\"\nwall_tools_queue_island_open = false\nwall_randomize_on_entry = true\nauto_check_updates = true\nupdate_source = \"official\"\n"
     );
     assert!(!dir.path().join("nested/general.toml.tmp").exists());
 }

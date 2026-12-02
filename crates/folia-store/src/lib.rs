@@ -32,7 +32,7 @@ pub use appearance::{
 pub use audio::{AudioSettings, ReplayGainMode};
 pub use developer::{DeveloperSettings, LogMode, clamp_interval_ms};
 pub use file_log::FileLog;
-pub use general::{GeneralSettings, HomeTab};
+pub use general::{GeneralSettings, HomeTab, UpdateSource};
 pub use graphics::{GpuPreference, GraphicsSettings, MotionSettings, MotionSurface};
 pub use log_file::{LOG_ENTRIES, LOG_LINES, LogFile};
 pub use memory::{MEMORY_HISTORY, MemoryHistory, MemoryMonitor, MemorySample};

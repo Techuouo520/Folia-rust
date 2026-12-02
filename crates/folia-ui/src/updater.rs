@@ -1,14 +1,17 @@
 // Signed desktop update checks, SHA-256 verified downloads, and in-place portable updates.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, BufWriter};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use folia_i18n::I18n;
+use folia_store::UpdateSource;
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length, Task};
 use lucide_static_svg::Icon;
+use rayon::prelude::*;
 use ring::digest::{Context, SHA256};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
@@ -22,6 +25,7 @@ pub const UPSTREAM_URL: &str = "https://github.com/chthollyphile/folia-major";
 pub const ANDROID_URL: &str = "https://github.com/Techuouo520/Folia-rust-android";
 pub const LICENSE_URL: &str = "https://github.com/Techuouo520/Folia-rust/blob/main/LICENSE";
 pub const DEFAULT_MANIFEST_URL: &str = "https://update.folia-rust.techuouo.com/desktop/stable/latest.json";
+pub const GITHUB_MANIFEST_URL: &str = "https://github.com/Techuouo520/Folia-rust/releases/latest/download/latest.json";
 const TECH_STACK: &str = "Rust · iced 0.14 · wgpu / WGSL · symphonia · cpal · QuickJS · Steam Audio";
 const LICENSE_NAME: &str = "GNU Affero General Public License v3.0 (AGPL-3.0-only)";
 const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -81,6 +85,7 @@ pub enum Message {
     OpenFolder,
     OpenUrl(&'static str),
     SetAutoCheck(bool),
+    SetSource(UpdateSource),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -237,14 +242,17 @@ fn old_binary_path(exe: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn manifest_url() -> String {
+pub fn manifest_url_for(source: UpdateSource) -> String {
     if cfg!(debug_assertions)
         && let Ok(url) = std::env::var("FOLIA_UPDATE_URL")
         && !url.trim().is_empty()
     {
         return url;
     }
-    DEFAULT_MANIFEST_URL.to_owned()
+    match source {
+        UpdateSource::Official => DEFAULT_MANIFEST_URL.to_owned(),
+        UpdateSource::Github => GITHUB_MANIFEST_URL.to_owned(),
+    }
 }
 
 fn check_https_url(url: &str) -> Result<(), String> {
@@ -282,8 +290,8 @@ async fn fetch_bounded(client: &reqwest::Client, url: &str, max_bytes: usize) ->
     Ok(FetchOutcome::Ok(bytes))
 }
 
-pub fn check_task(generation: u64, manual: bool) -> Task<crate::Message> {
-    let url = manifest_url();
+pub fn check_task(generation: u64, manual: bool, source: UpdateSource) -> Task<crate::Message> {
+    let url = manifest_url_for(source);
     Task::future(async move {
         let result = check_remote(&url, &PUBLIC_KEY).await;
         crate::Message::Updater(Message::Checked(generation, manual, result))
@@ -324,10 +332,21 @@ pub fn download_task(generation: u64, update: AvailableUpdate, cache_dir: PathBu
     })
 }
 
+fn archive_ext(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        "tar.gz"
+    } else if lower.ends_with(".7z") {
+        "7z"
+    } else {
+        "zip"
+    }
+}
+
 async fn download_artifact(update: &AvailableUpdate, cache_dir: &Path) -> Result<PathBuf, String> {
     let artifact = update.artifact.as_ref().ok_or_else(|| "no package for this platform".to_owned())?;
     check_https_url(&artifact.url)?;
-    let ext = if artifact.url.ends_with(".tar.gz") { "tar.gz" } else { "zip" };
+    let ext = archive_ext(&artifact.url);
     let dir = cache_dir.join("updates");
     std::fs::create_dir_all(&dir).map_err(|err| format!("cannot create update directory: {err}"))?;
     let final_path = dir.join(format!("folia-v{}-{}.{ext}", update.version, target_id()));
@@ -409,6 +428,145 @@ fn find_extracted_root(stage: &Path, exe_name: &str) -> Option<PathBuf> {
     None
 }
 
+const EXTRACT_BUF_BYTES: usize = 256 * 1024;
+
+fn safe_relative_path(raw: &Path) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("unsafe archive path: {}", raw.display()));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("empty archive entry path".to_owned());
+    }
+    Ok(clean)
+}
+
+#[cfg(unix)]
+fn apply_unix_exec(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if mode & 0o111 != 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_unix_exec(_path: &Path, _mode: u32) {}
+
+fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(archive_path).map_err(|err| format!("open zip failed: {err}"))?;
+    let mut reader = zip::ZipArchive::new(BufReader::with_capacity(EXTRACT_BUF_BYTES, file))
+        .map_err(|err| format!("invalid zip archive: {err}"))?;
+    let mut files = Vec::new();
+    for index in 0..reader.len() {
+        let entry = reader.by_index_raw(index).map_err(|err| format!("read zip entry failed: {err}"))?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err("unsafe zip entry path".to_owned());
+        };
+        let out_path = dest.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(|err| format!("create dir failed: {err}"))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| format!("create dir failed: {err}"))?;
+            }
+            files.push((index, out_path, entry.unix_mode().unwrap_or(0)));
+        }
+    }
+    drop(reader);
+
+    files.into_par_iter().try_for_each(|(index, out_path, mode)| -> Result<(), String> {
+        let file = std::fs::File::open(archive_path).map_err(|err| format!("open zip failed: {err}"))?;
+        let mut reader = zip::ZipArchive::new(BufReader::with_capacity(EXTRACT_BUF_BYTES, file))
+            .map_err(|err| format!("invalid zip archive: {err}"))?;
+        let mut entry = reader.by_index(index).map_err(|err| format!("extract zip entry failed: {err}"))?;
+        let out = std::fs::File::create(&out_path).map_err(|err| format!("create file failed: {err}"))?;
+        let mut writer = BufWriter::with_capacity(EXTRACT_BUF_BYTES, out);
+        std::io::copy(&mut entry, &mut writer).map_err(|err| format!("write zip entry failed: {err}"))?;
+        std::io::Write::flush(&mut writer).map_err(|err| format!("flush zip entry failed: {err}"))?;
+        apply_unix_exec(&out_path, mode);
+        Ok(())
+    })
+}
+
+fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(archive_path).map_err(|err| format!("open tar.gz failed: {err}"))?;
+    let gz = flate2::read::GzDecoder::new(BufReader::with_capacity(EXTRACT_BUF_BYTES, file));
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive.entries().map_err(|err| format!("read tar.gz failed: {err}"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|err| format!("read tar entry failed: {err}"))?;
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() {
+            continue;
+        }
+        let raw_path = entry.path().map_err(|err| format!("invalid tar path: {err}"))?;
+        let rel = safe_relative_path(&raw_path)?;
+        let out_path = dest.join(rel);
+        if kind.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(|err| format!("create dir failed: {err}"))?;
+        } else if kind.is_file() {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| format!("create dir failed: {err}"))?;
+            }
+            let mode = entry.header().mode().unwrap_or(0);
+            let out = std::fs::File::create(&out_path).map_err(|err| format!("create file failed: {err}"))?;
+            let mut writer = BufWriter::with_capacity(EXTRACT_BUF_BYTES, out);
+            std::io::copy(&mut entry, &mut writer).map_err(|err| format!("write tar entry failed: {err}"))?;
+            std::io::Write::flush(&mut writer).map_err(|err| format!("flush tar entry failed: {err}"))?;
+            apply_unix_exec(&out_path, mode);
+        }
+    }
+    Ok(())
+}
+
+fn extract_7z(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let mut reader = sevenz_rust2::ArchiveReader::open(archive_path, sevenz_rust2::Password::empty())
+        .map_err(|err| format!("open 7z failed: {err}"))?;
+    let map_io = |err| sevenz_rust2::Error::Io(err, "".into());
+    reader
+        .for_each_entries(|entry, stream| {
+            let rel = match safe_relative_path(Path::new(entry.name())) {
+                Ok(path) => path,
+                Err(msg) => return Err(sevenz_rust2::Error::Other(msg.into())),
+            };
+            let out_path = dest.join(rel);
+            if entry.is_directory() {
+                std::fs::create_dir_all(&out_path).map_err(map_io)?;
+                return Ok(true);
+            }
+            if !entry.has_stream() {
+                return Ok(true);
+            }
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(map_io)?;
+            }
+            let out = std::fs::File::create(&out_path).map_err(map_io)?;
+            let mut writer = BufWriter::with_capacity(EXTRACT_BUF_BYTES, out);
+            std::io::copy(stream, &mut writer).map_err(map_io)?;
+            std::io::Write::flush(&mut writer).map_err(map_io)?;
+            Ok(true)
+        })
+        .map_err(|err| format!("extract 7z failed: {err}"))
+}
+
+/// Extracts a `.zip`, `.tar.gz`, or `.7z` update archive in-process without external tools.
+pub fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
+    let name = archive.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
+    if name.ends_with(".7z") {
+        extract_7z(archive, dest)
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        extract_tar_gz(archive, dest)
+    } else {
+        extract_zip(archive, dest)
+    }
+}
+
 fn apply_portable_update(archive: &Path, cache_dir: &Path, version: &str) -> Result<ApplyOutcome, String> {
     let updates_dir = cache_dir.join("updates");
     let exe = std::env::current_exe().map_err(|err| format!("cannot locate executable: {err}"))?;
@@ -423,14 +581,8 @@ fn apply_portable_update(archive: &Path, cache_dir: &Path, version: &str) -> Res
         let _ = std::fs::remove_dir_all(&stage);
     }
     std::fs::create_dir_all(&stage).map_err(|err| format!("cannot create staging directory: {err}"))?;
-    let status = std::process::Command::new("tar")
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&stage)
-        .status()
-        .map_err(|err| format!("archive extraction failed: {err}"))?;
-    if !status.success() {
+    if let Err(err) = extract_archive(archive, &stage) {
+        tracing::warn!(%err, "in-process update archive extraction failed");
         let _ = std::fs::remove_dir_all(&stage);
         return open_folder_fallback(&updates_dir);
     }
@@ -484,6 +636,7 @@ pub fn settings_groups<'a>(
     tokens: Tokens,
     updater: &'a Updater,
     auto_check: bool,
+    source: UpdateSource,
 ) -> Vec<Group<'a, crate::Message>> {
     let version_label = format!("Folia-rust v{}", current_version());
     let (status_line, controls, notes) = update_row_parts(i18n, tokens, updater);
@@ -498,13 +651,26 @@ pub fn settings_groups<'a>(
         hero_below = hero_below.push(notes_el);
     }
 
+    let source_options = vec![
+        (UpdateSource::Official, i18n.t("options.updateSourceOfficial").to_owned()),
+        (UpdateSource::Github, i18n.t("options.updateSourceGithub").to_owned()),
+    ];
+
     let overview_rows = vec![
         Row {
             note: None,
             label: version_label,
-            hint: Some(i18n.t("options.aboutTagline").to_owned()),
+            hint: None,
             control: controls,
             below: Some(hero_below.into()),
+            sub: false,
+        },
+        Row {
+            note: None,
+            label: i18n.t("options.updateSource").to_owned(),
+            hint: Some(i18n.t("options.updateSourceDesc").to_owned()),
+            control: kit::segmented(tokens, source_options, source, None, |next| umsg(Message::SetSource(next))),
+            below: None,
             sub: false,
         },
         Row {
