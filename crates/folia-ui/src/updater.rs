@@ -1,13 +1,16 @@
 // Signed desktop update checks, SHA-256 verified downloads, and in-place portable updates.
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use folia_i18n::I18n;
 use folia_store::UpdateSource;
+use iced::futures::SinkExt as _;
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length, Task};
 use lucide_static_svg::Icon;
@@ -78,8 +81,10 @@ pub enum Message {
     Check,
     Checked(u64, bool, Result<Option<AvailableUpdate>, String>),
     Download,
+    DownloadProgress { generation: u64, downloaded: u64, total: u64, speed_bps: u64 },
     Downloaded(u64, Result<PathBuf, String>),
     Install,
+    InstallProgress { generation: u64, done: u64, total: u64 },
     Installed(u64, Result<ApplyOutcome, String>),
     Skip,
     OpenFolder,
@@ -95,12 +100,21 @@ pub enum Status {
     Checking,
     UpToDate,
     Available(AvailableUpdate),
-    Downloading(AvailableUpdate),
+    Downloading {
+        update: AvailableUpdate,
+        downloaded: u64,
+        total: u64,
+        speed_bps: u64,
+    },
     Ready {
         update: AvailableUpdate,
         path: PathBuf,
     },
-    Installing(AvailableUpdate),
+    Installing {
+        update: AvailableUpdate,
+        done: u64,
+        total: u64,
+    },
     OpenedFolder(PathBuf),
     Error(String),
 }
@@ -231,9 +245,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
 pub fn cleanup_old_binary() {
     let Ok(exe) = std::env::current_exe() else { return };
     let old = old_binary_path(&exe);
-    if old.exists() {
-        let _ = std::fs::remove_file(old);
+    if !old.exists() {
+        return;
     }
+    if std::fs::remove_file(&old).is_ok() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(150));
+            if !old.exists() || std::fs::remove_file(&old).is_ok() {
+                break;
+            }
+        }
+    });
 }
 
 fn old_binary_path(exe: &Path) -> PathBuf {
@@ -326,10 +351,17 @@ pub async fn check_remote(url: &str, public_key: &[u8]) -> Result<Option<Availab
 }
 
 pub fn download_task(generation: u64, update: AvailableUpdate, cache_dir: PathBuf) -> Task<crate::Message> {
-    Task::future(async move {
-        let result = download_artifact(&update, &cache_dir).await;
-        crate::Message::Updater(Message::Downloaded(generation, result))
-    })
+    let stream = iced::stream::channel::<Message>(
+        32,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            let result = download_artifact(&update, &cache_dir, |downloaded, total, speed_bps| {
+                let _ = output.try_send(Message::DownloadProgress { generation, downloaded, total, speed_bps });
+            })
+            .await;
+            let _ = output.send(Message::Downloaded(generation, result)).await;
+        },
+    );
+    Task::run(stream, crate::Message::Updater)
 }
 
 fn archive_ext(url: &str) -> &'static str {
@@ -343,7 +375,11 @@ fn archive_ext(url: &str) -> &'static str {
     }
 }
 
-async fn download_artifact(update: &AvailableUpdate, cache_dir: &Path) -> Result<PathBuf, String> {
+async fn download_artifact(
+    update: &AvailableUpdate,
+    cache_dir: &Path,
+    mut on_progress: impl FnMut(u64, u64, u64),
+) -> Result<PathBuf, String> {
     let artifact = update.artifact.as_ref().ok_or_else(|| "no package for this platform".to_owned())?;
     check_https_url(&artifact.url)?;
     let ext = archive_ext(&artifact.url);
@@ -360,13 +396,30 @@ async fn download_artifact(update: &AvailableUpdate, cache_dir: &Path) -> Result
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
+    let total = resp.content_length().unwrap_or(artifact.size);
     let mut file = std::fs::File::create(&part_path).map_err(|err| format!("cannot create download file: {err}"))?;
     let mut hasher = Context::new(&SHA256);
+    let mut downloaded: u64 = 0;
+    let mut window_bytes: u64 = 0;
+    let mut window_start = Instant::now();
+    let mut speed_bps: u64 = 0;
+    on_progress(0, total, 0);
     while let Some(chunk) = resp.chunk().await.map_err(|err| format!("download interrupted: {err}"))? {
-        use std::io::Write as _;
         file.write_all(&chunk).map_err(|err| format!("write error: {err}"))?;
         hasher.update(&chunk);
+        let len = chunk.len() as u64;
+        downloaded = downloaded.saturating_add(len);
+        window_bytes = window_bytes.saturating_add(len);
+        let elapsed = window_start.elapsed();
+        if elapsed >= Duration::from_millis(120) {
+            let instant_bps = (window_bytes as f64 / elapsed.as_secs_f64()) as u64;
+            speed_bps = if speed_bps == 0 { instant_bps } else { (speed_bps * 3 + instant_bps) / 4 };
+            on_progress(downloaded, total, speed_bps);
+            window_bytes = 0;
+            window_start = Instant::now();
+        }
     }
+    on_progress(downloaded, total, speed_bps);
     drop(file);
     let actual = hex_lower(hasher.finish().as_ref());
     if !actual.eq_ignore_ascii_case(artifact.sha256.trim()) {
@@ -381,13 +434,24 @@ async fn download_artifact(update: &AvailableUpdate, cache_dir: &Path) -> Result
 }
 
 pub fn install_task(generation: u64, archive: PathBuf, cache_dir: PathBuf, version: String) -> Task<crate::Message> {
-    Task::future(async move {
-        let result = tokio::task::spawn_blocking(move || apply_portable_update(&archive, &cache_dir, &version))
+    let stream = iced::stream::channel::<Message>(
+        32,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            let tx = std::sync::Mutex::new(output.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                apply_portable_update(&archive, &cache_dir, &version, move |done, total| {
+                    if let Ok(mut sender) = tx.lock() {
+                        let _ = sender.try_send(Message::InstallProgress { generation, done, total });
+                    }
+                })
+            })
             .await
             .map_err(|err| format!("update task failed: {err}"))
             .and_then(|res| res);
-        crate::Message::Updater(Message::Installed(generation, result))
-    })
+            let _ = output.send(Message::Installed(generation, result)).await;
+        },
+    );
+    Task::run(stream, crate::Message::Updater)
 }
 
 fn dir_writable(dir: &Path) -> bool {
@@ -458,11 +522,81 @@ fn apply_unix_exec(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn apply_unix_exec(_path: &Path, _mode: u32) {}
 
-fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
+struct ProgressTracker {
+    done: AtomicU64,
+    total: u64,
+    last_emit: std::sync::Mutex<Instant>,
+    emit: Box<dyn Fn(u64, u64) + Send + Sync>,
+}
+
+impl ProgressTracker {
+    fn new(total: u64, emit: impl Fn(u64, u64) + Send + Sync + 'static) -> Arc<Self> {
+        let tracker = Arc::new(Self {
+            done: AtomicU64::new(0),
+            total,
+            last_emit: std::sync::Mutex::new(Instant::now() - Duration::from_secs(1)),
+            emit: Box::new(emit),
+        });
+        (tracker.emit)(0, total);
+        tracker
+    }
+
+    fn add(&self, delta: u64) {
+        let done = self.done.fetch_add(delta, Ordering::Relaxed).saturating_add(delta);
+        if let Ok(mut last) = self.last_emit.try_lock()
+            && last.elapsed() >= Duration::from_millis(80)
+        {
+            *last = Instant::now();
+            (self.emit)(done.min(self.total.max(done)), self.total);
+        }
+    }
+
+    fn finish(&self) {
+        let done = self.done.load(Ordering::Relaxed);
+        (self.emit)(self.total.max(done), self.total.max(done));
+    }
+}
+
+struct ProgressWriter<W> {
+    inner: W,
+    tracker: Arc<ProgressTracker>,
+}
+
+impl<W: Write> Write for ProgressWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.tracker.add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct ProgressReader<R> {
+    inner: R,
+    tracker: Arc<ProgressTracker>,
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.tracker.add(count as u64);
+        Ok(count)
+    }
+}
+
+fn extract_zip(
+    archive_path: &Path,
+    dest: &Path,
+    emit: impl Fn(u64, u64) + Send + Sync + 'static,
+) -> Result<(), String> {
     let file = std::fs::File::open(archive_path).map_err(|err| format!("open zip failed: {err}"))?;
     let mut reader = zip::ZipArchive::new(BufReader::with_capacity(EXTRACT_BUF_BYTES, file))
         .map_err(|err| format!("invalid zip archive: {err}"))?;
     let mut files = Vec::new();
+    let mut total_bytes: u64 = 0;
     for index in 0..reader.len() {
         let entry = reader.by_index_raw(index).map_err(|err| format!("read zip entry failed: {err}"))?;
         let Some(rel) = entry.enclosed_name() else {
@@ -475,28 +609,40 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| format!("create dir failed: {err}"))?;
             }
+            total_bytes = total_bytes.saturating_add(entry.size());
             files.push((index, out_path, entry.unix_mode().unwrap_or(0)));
         }
     }
     drop(reader);
 
+    let tracker = ProgressTracker::new(total_bytes, emit);
     files.into_par_iter().try_for_each(|(index, out_path, mode)| -> Result<(), String> {
         let file = std::fs::File::open(archive_path).map_err(|err| format!("open zip failed: {err}"))?;
         let mut reader = zip::ZipArchive::new(BufReader::with_capacity(EXTRACT_BUF_BYTES, file))
             .map_err(|err| format!("invalid zip archive: {err}"))?;
         let mut entry = reader.by_index(index).map_err(|err| format!("extract zip entry failed: {err}"))?;
         let out = std::fs::File::create(&out_path).map_err(|err| format!("create file failed: {err}"))?;
-        let mut writer = BufWriter::with_capacity(EXTRACT_BUF_BYTES, out);
+        let mut writer =
+            ProgressWriter { inner: BufWriter::with_capacity(EXTRACT_BUF_BYTES, out), tracker: tracker.clone() };
         std::io::copy(&mut entry, &mut writer).map_err(|err| format!("write zip entry failed: {err}"))?;
-        std::io::Write::flush(&mut writer).map_err(|err| format!("flush zip entry failed: {err}"))?;
+        writer.flush().map_err(|err| format!("flush zip entry failed: {err}"))?;
         apply_unix_exec(&out_path, mode);
         Ok(())
-    })
+    })?;
+    tracker.finish();
+    Ok(())
 }
 
-fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
+fn extract_tar_gz(
+    archive_path: &Path,
+    dest: &Path,
+    emit: impl Fn(u64, u64) + Send + Sync + 'static,
+) -> Result<(), String> {
     let file = std::fs::File::open(archive_path).map_err(|err| format!("open tar.gz failed: {err}"))?;
-    let gz = flate2::read::GzDecoder::new(BufReader::with_capacity(EXTRACT_BUF_BYTES, file));
+    let total_bytes = file.metadata().map_or(0, |meta| meta.len());
+    let tracker = ProgressTracker::new(total_bytes, emit);
+    let counted = ProgressReader { inner: file, tracker: tracker.clone() };
+    let gz = flate2::read::GzDecoder::new(BufReader::with_capacity(EXTRACT_BUF_BYTES, counted));
     let mut archive = tar::Archive::new(gz);
     let entries = archive.entries().map_err(|err| format!("read tar.gz failed: {err}"))?;
     for entry in entries {
@@ -518,16 +664,19 @@ fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
             let out = std::fs::File::create(&out_path).map_err(|err| format!("create file failed: {err}"))?;
             let mut writer = BufWriter::with_capacity(EXTRACT_BUF_BYTES, out);
             std::io::copy(&mut entry, &mut writer).map_err(|err| format!("write tar entry failed: {err}"))?;
-            std::io::Write::flush(&mut writer).map_err(|err| format!("flush tar entry failed: {err}"))?;
+            writer.flush().map_err(|err| format!("flush tar entry failed: {err}"))?;
             apply_unix_exec(&out_path, mode);
         }
     }
+    tracker.finish();
     Ok(())
 }
 
-fn extract_7z(archive_path: &Path, dest: &Path) -> Result<(), String> {
+fn extract_7z(archive_path: &Path, dest: &Path, emit: impl Fn(u64, u64) + Send + Sync + 'static) -> Result<(), String> {
     let mut reader = sevenz_rust2::ArchiveReader::open(archive_path, sevenz_rust2::Password::empty())
         .map_err(|err| format!("open 7z failed: {err}"))?;
+    let total_bytes: u64 = reader.archive().files.iter().map(|entry| entry.size).sum();
+    let tracker = ProgressTracker::new(total_bytes, emit);
     let map_io = |err| sevenz_rust2::Error::Io(err, "".into());
     reader
         .for_each_entries(|entry, stream| {
@@ -547,27 +696,43 @@ fn extract_7z(archive_path: &Path, dest: &Path) -> Result<(), String> {
                 std::fs::create_dir_all(parent).map_err(map_io)?;
             }
             let out = std::fs::File::create(&out_path).map_err(map_io)?;
-            let mut writer = BufWriter::with_capacity(EXTRACT_BUF_BYTES, out);
+            let mut writer =
+                ProgressWriter { inner: BufWriter::with_capacity(EXTRACT_BUF_BYTES, out), tracker: tracker.clone() };
             std::io::copy(stream, &mut writer).map_err(map_io)?;
-            std::io::Write::flush(&mut writer).map_err(map_io)?;
+            writer.flush().map_err(map_io)?;
             Ok(true)
         })
-        .map_err(|err| format!("extract 7z failed: {err}"))
+        .map_err(|err| format!("extract 7z failed: {err}"))?;
+    tracker.finish();
+    Ok(())
 }
 
 /// Extracts a `.zip`, `.tar.gz`, or `.7z` update archive in-process without external tools.
 pub fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
+    extract_archive_with_progress(archive, dest, |_, _| {})
+}
+
+fn extract_archive_with_progress(
+    archive: &Path,
+    dest: &Path,
+    emit: impl Fn(u64, u64) + Send + Sync + 'static,
+) -> Result<(), String> {
     let name = archive.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
     if name.ends_with(".7z") {
-        extract_7z(archive, dest)
+        extract_7z(archive, dest, emit)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        extract_tar_gz(archive, dest)
+        extract_tar_gz(archive, dest, emit)
     } else {
-        extract_zip(archive, dest)
+        extract_zip(archive, dest, emit)
     }
 }
 
-fn apply_portable_update(archive: &Path, cache_dir: &Path, version: &str) -> Result<ApplyOutcome, String> {
+fn apply_portable_update(
+    archive: &Path,
+    cache_dir: &Path,
+    version: &str,
+    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
+) -> Result<ApplyOutcome, String> {
     let updates_dir = cache_dir.join("updates");
     let exe = std::env::current_exe().map_err(|err| format!("cannot locate executable: {err}"))?;
     let Some(install_dir) = exe.parent() else {
@@ -581,7 +746,7 @@ fn apply_portable_update(archive: &Path, cache_dir: &Path, version: &str) -> Res
         let _ = std::fs::remove_dir_all(&stage);
     }
     std::fs::create_dir_all(&stage).map_err(|err| format!("cannot create staging directory: {err}"))?;
-    if let Err(err) = extract_archive(archive, &stage) {
+    if let Err(err) = extract_archive_with_progress(archive, &stage, on_progress) {
         tracing::warn!(%err, "in-process update archive extraction failed");
         let _ = std::fs::remove_dir_all(&stage);
         return open_folder_fallback(&updates_dir);
@@ -601,11 +766,13 @@ fn apply_portable_update(archive: &Path, cache_dir: &Path, version: &str) -> Res
         let _ = std::fs::rename(&old_exe, &exe);
         return Err(format!("cannot install new executable: {err}"));
     }
+    apply_unix_exec(&exe, 0o755);
     let new_assets = root.join("assets");
     if new_assets.is_dir() {
         let _ = copy_dir_recursive(&new_assets, &install_dir.join("assets"));
     }
     let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_file(archive);
     std::process::Command::new(&exe).spawn().map_err(|err| format!("failed to launch updated app: {err}"))?;
     Ok(ApplyOutcome::Restarted)
 }
@@ -801,13 +968,17 @@ fn update_row_parts<'a>(
             ));
             (title, btns.into(), notes)
         }
-        Status::Downloading(update) => {
+        Status::Downloading { update, downloaded, total, speed_bps } => {
             let title = i18n.format("options.updateDownloading", &[("version", &update.version)]);
-            let notes = pick_notes(&update.notes, i18n).map(|body| notes_box(tokens, body));
+            let progress = download_progress_box(tokens, *downloaded, *total, *speed_bps);
+            let below = match pick_notes(&update.notes, i18n) {
+                Some(body) => column![progress, notes_box(tokens, body)].spacing(8).into(),
+                None => progress,
+            };
             (
                 title,
                 kit::action_button(tokens, i18n.t("options.updateDownloadingBtn"), Some(Icon::Download), true, None),
-                notes,
+                Some(below),
             )
         }
         Status::Ready { update, .. } => {
@@ -833,10 +1004,10 @@ fn update_row_parts<'a>(
             .align_y(Alignment::Center);
             (title, btns.into(), notes)
         }
-        Status::Installing(update) => (
+        Status::Installing { update, done, total } => (
             i18n.format("options.updateInstalling", &[("version", &update.version)]),
             kit::action_button(tokens, i18n.t("options.updateInstallingBtn"), Some(Icon::RotateCw), true, None),
-            None,
+            Some(extract_progress_box(tokens, *done, *total)),
         ),
         Status::OpenedFolder(dir) => (
             format!("{} ({})", i18n.t("options.updateManualReplace"), dir.display()),
@@ -891,6 +1062,67 @@ fn meta_badge<'a>(tokens: Tokens, label: &'a str) -> Element<'a, crate::Message>
         .padding([3, 8])
         .style(move |_| kit::rounded(tokens.fill, 6.0))
         .into()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+fn progress_bar<'a>(tokens: Tokens, fraction: f32) -> Element<'a, crate::Message> {
+    let pct = (fraction.clamp(0.0, 1.0) * 1000.0).round() as u16;
+    let bar = if pct == 0 {
+        row![space().width(Length::Fill).height(6)]
+    } else if pct >= 1000 {
+        row![container(space().width(Length::Fill).height(6)).style(move |_| kit::rounded(tokens.accent, 3.0))]
+    } else {
+        row![
+            container(space().width(Length::Fill).height(6))
+                .width(Length::FillPortion(pct))
+                .style(move |_| kit::rounded(tokens.accent, 3.0)),
+            space().width(Length::FillPortion(1000 - pct)).height(6),
+        ]
+    };
+    container(bar).width(Length::Fill).height(6).style(move |_| kit::rounded(tokens.track, 3.0)).into()
+}
+
+fn download_progress_box<'a>(
+    tokens: Tokens,
+    downloaded: u64,
+    total: u64,
+    speed_bps: u64,
+) -> Element<'a, crate::Message> {
+    let fraction = if total > 0 { (downloaded as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let speed = format!("{}/s", format_bytes(speed_bps));
+    let detail = if total > 0 {
+        let pct = (fraction * 100.0).round() as u32;
+        format!("{} / {} · {speed} · {pct}%", format_bytes(downloaded), format_bytes(total))
+    } else {
+        format!("{} · {speed}", format_bytes(downloaded))
+    };
+    column![progress_bar(tokens, fraction), text(detail).size(12.0).color(tokens.t2)].spacing(6).into()
+}
+
+fn extract_progress_box<'a>(tokens: Tokens, done: u64, total: u64) -> Element<'a, crate::Message> {
+    let fraction = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let detail = if total > 0 {
+        let pct = (fraction * 100.0).round() as u32;
+        format!("{} / {} · {pct}%", format_bytes(done), format_bytes(total))
+    } else {
+        format_bytes(done)
+    };
+    column![progress_bar(tokens, fraction), text(detail).size(12.0).color(tokens.t2)].spacing(6).into()
 }
 
 fn notes_box<'a>(tokens: Tokens, body: &'a str) -> Element<'a, crate::Message> {

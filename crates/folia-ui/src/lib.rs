@@ -3665,14 +3665,31 @@ impl Shell {
             Msg::Download => {
                 let Status::Available(update) = self.updater.status.clone() else { return Task::none() };
                 let generation = self.updater.next_generation();
-                self.updater.status = Status::Downloading(update.clone());
+                let total = update.artifact.as_ref().map_or(0, |artifact| artifact.size);
+                self.updater.status =
+                    Status::Downloading { update: update.clone(), downloaded: 0, total, speed_bps: 0 };
                 updater::download_task(generation, update, self.data_dir.clone())
+            }
+            Msg::DownloadProgress { generation, downloaded, total, speed_bps } => {
+                if generation != self.updater.current_generation() {
+                    return Task::none();
+                }
+                if let Status::Downloading { downloaded: cur, total: tot, speed_bps: spd, .. } =
+                    &mut self.updater.status
+                {
+                    *cur = downloaded;
+                    if total > 0 {
+                        *tot = total;
+                    }
+                    *spd = speed_bps;
+                }
+                Task::none()
             }
             Msg::Downloaded(generation, result) => {
                 if generation != self.updater.current_generation() {
                     return Task::none();
                 }
-                let Status::Downloading(update) = self.updater.status.clone() else { return Task::none() };
+                let Status::Downloading { update, .. } = self.updater.status.clone() else { return Task::none() };
                 match result {
                     Ok(path) => self.updater.status = Status::Ready { update, path },
                     Err(err) => {
@@ -3686,8 +3703,18 @@ impl Shell {
                 let Status::Ready { update, path } = self.updater.status.clone() else { return Task::none() };
                 let generation = self.updater.next_generation();
                 let version = update.version.clone();
-                self.updater.status = Status::Installing(update);
+                self.updater.status = Status::Installing { update, done: 0, total: 0 };
                 updater::install_task(generation, path, self.data_dir.clone(), version)
+            }
+            Msg::InstallProgress { generation, done, total } => {
+                if generation != self.updater.current_generation() {
+                    return Task::none();
+                }
+                if let Status::Installing { done: cur, total: tot, .. } = &mut self.updater.status {
+                    *cur = done;
+                    *tot = total;
+                }
+                Task::none()
             }
             Msg::Installed(generation, result) => {
                 if generation != self.updater.current_generation() {
