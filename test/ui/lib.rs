@@ -333,3 +333,34 @@ mod playback_navigation;
 
 #[cfg(test)]
 mod themes;
+
+#[test]
+fn updater_semver_throttle_and_manifest_signature() {
+    use folia_ui::updater;
+    assert!(updater::is_newer("0.1.3", "0.1.4"));
+    assert!(updater::is_newer("0.1.3", "v0.2.0"));
+    assert!(updater::is_newer("0.1.4-beta.1", "0.1.4"));
+    assert!(!updater::is_newer("0.1.4", "0.1.4"));
+    assert!(!updater::is_newer("0.2.0", "0.1.9"));
+    assert!(!updater::is_newer("0.1.4", "0.1.4-beta.1"));
+
+    assert!(!updater::should_auto_check(false, None, 100_000));
+    assert!(updater::should_auto_check(true, None, 100_000));
+    assert!(!updater::should_auto_check(true, Some(100_000), 100_000 + 86_399));
+    assert!(updater::should_auto_check(true, Some(100_000), 100_000 + 86_400));
+
+    let payload = br#"{"version":"0.1.4","targets":{"windows-x64":{"url":"https://update.folia-rust.techuouo.com/desktop/releases/v0.1.4/folia.zip","sha256":"abc","size":123}}}"#;
+    let manifest = updater::parse_manifest(payload).unwrap();
+    assert_eq!(manifest.version, "0.1.4");
+    assert_eq!(manifest.targets["windows-x64"].size, 123);
+
+    // RFC 8032 test vector 1 (empty message) verifies Ed25519 accept + tamper rejection.
+    let pub_key: [u8; 32] = [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1,
+        0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+    ];
+    let valid_sig = "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc+bRr0lv18FlbviRlUUFDjnoQCw==";
+    assert!(updater::verify_manifest_signature(b"", valid_sig, &pub_key).is_ok());
+    assert!(updater::verify_manifest_signature(b"tampered", valid_sig, &pub_key).is_err());
+    assert_eq!(updater::sha256_hex(b"folia"), "6714c28bf5b8105e75da007bb8bb3947b7df5ca4048b7de0f8eea064f00fffc4");
+}

@@ -41,6 +41,7 @@ pub enum Section {
     Storage,
     Graphics,
     Developer,
+    About,
     Sources,
     Ai,
 }
@@ -56,6 +57,7 @@ impl Section {
             Section::Storage => "options.settingsPageStorage",
             Section::Graphics => "options.settingsPageGraphics",
             Section::Developer => "options.settingsPageDeveloper",
+            Section::About => "options.settingsPageAbout",
             Section::Sources => "options.customSources",
             Section::Ai => "options.settingsPageAi",
         }
@@ -71,6 +73,7 @@ impl Section {
             Section::Storage => Icon::HardDrive,
             Section::Graphics => Icon::Gauge,
             Section::Developer => Icon::Terminal,
+            Section::About => Icon::Info,
             Section::Sources => Icon::ListMusic,
             Section::Ai => Icon::Sparkles,
         }
@@ -84,7 +87,7 @@ const NAV: [(&str, &[Section]); 3] = [
         "options.settingsGroupApp",
         &[Section::General, Section::Graphics, Section::Sources, Section::Ai, Section::Integration, Section::Storage],
     ),
-    ("options.settingsGroupAdvanced", &[Section::Developer]),
+    ("options.settingsGroupAdvanced", &[Section::Developer, Section::About]),
 ];
 
 /// A group of one page: its anchor id, heading and whether it is drawn without the heading.
@@ -103,6 +106,9 @@ const PERFORMANCE: GroupDef =
     GroupDef { id: "graphicsPerformance", title: "options.labPerformanceSection", bare: false };
 const MOTION: GroupDef = GroupDef { id: "graphicsMotion", title: "options.reduceMotionSection", bare: false };
 const DEVELOPER: GroupDef = GroupDef { id: "developerTools", title: "options.developerTools", bare: true };
+const ABOUT: GroupDef = GroupDef { id: "aboutApp", title: "options.settingsPageAbout", bare: true };
+const ABOUT_CREDITS: GroupDef = GroupDef { id: "aboutCredits", title: "options.aboutCreditsGroup", bare: false };
+const ABOUT_PROJECT: GroupDef = GroupDef { id: "aboutProject", title: "options.aboutProjectGroup", bare: false };
 const SOURCES: GroupDef = GroupDef { id: "customSources", title: "options.customSources", bare: true };
 const WALL: GroupDef = GroupDef { id: "libraryWallLook", title: "libraryBravais.toolsAppearance", bare: false };
 const SONG_THEME: GroupDef = GroupDef { id: "songTheme", title: "options.settingsHeadingSongTheme", bare: false };
@@ -180,6 +186,14 @@ const OPTIONS: &[(Section, GroupDef, &str)] = &[
     (Section::Developer, DEVELOPER, "options.debugLogsToFile"),
     (Section::Developer, DEVELOPER, "options.memoryMonitor"),
     (Section::Developer, DEVELOPER, "options.memoryMonitorInterval"),
+    (Section::About, ABOUT, "options.checkUpdates"),
+    (Section::About, ABOUT, "options.autoCheckUpdates"),
+    (Section::About, ABOUT_CREDITS, "options.aboutAuthor"),
+    (Section::About, ABOUT_CREDITS, "options.aboutUpstream"),
+    (Section::About, ABOUT_CREDITS, "options.aboutAndroid"),
+    (Section::About, ABOUT_PROJECT, "options.aboutHomepage"),
+    (Section::About, ABOUT_PROJECT, "options.aboutTechStack"),
+    (Section::About, ABOUT_PROJECT, "options.aboutLicense"),
 ];
 
 #[derive(Debug, Clone)]
@@ -245,6 +259,8 @@ pub struct Values<'a> {
     pub developer_settings: &'a folia_store::DeveloperSettings,
     pub runtime_log: &'a folia_store::RuntimeLog,
     pub memory_log_path: &'a std::path::Path,
+    pub updater: &'a crate::updater::Updater,
+    pub auto_check_updates: bool,
 }
 
 pub struct Settings {
@@ -625,14 +641,6 @@ impl Settings {
             return container(column![search, space().height(8), strip])
                 .padding(Padding { top: 12.0, right: 12.0, bottom: 8.0, left: 12.0 })
                 .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(tokens.side.into()),
-                    border: Border {
-                        radius: iced::border::Radius::default().top_left(16.0).top_right(16.0),
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                })
                 .into();
         }
         let mut nav = column![space().height(4)];
@@ -646,14 +654,6 @@ impl Settings {
             .width(SIDE_WIDTH)
             .height(Length::Fill)
             .padding(Padding { top: 14.0, right: 10.0, bottom: 10.0, left: 10.0 })
-            .style(move |_| container::Style {
-                background: Some(tokens.side.into()),
-                border: Border {
-                    radius: iced::border::Radius::default().top_left(16.0).bottom_left(16.0),
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            })
             .into()
     }
 
@@ -1172,6 +1172,7 @@ impl Settings {
                 values.runtime_log,
                 values.memory_log_path,
             ),
+            Section::About => crate::updater::settings_groups(i18n, tokens, values.updater, values.auto_check_updates),
         }
     }
 }

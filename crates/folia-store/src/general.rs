@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Domain, Store, StoreError};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralSettings {
     pub language: LanguagePreference,
@@ -18,6 +22,28 @@ pub struct GeneralSettings {
     pub wall_tools_queue_island_open: bool,
     /// Randomizes cover positions once per visit, independently of the playback queue.
     pub wall_randomize_on_entry: bool,
+    /// Checks for desktop updates automatically after startup when enabled.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Version skipped by the user for automatic update prompts.
+    pub skipped_update_version: Option<String>,
+    /// Unix timestamp in seconds of the most recent automatic update check.
+    pub last_update_check: Option<u64>,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            language: LanguagePreference::default(),
+            home_tab: HomeTab::default(),
+            online_provider: None,
+            wall_tools_queue_island_open: false,
+            wall_randomize_on_entry: false,
+            auto_check_updates: true,
+            skipped_update_version: None,
+            last_update_check: None,
+        }
+    }
 }
 
 /// The home page's first-level tabs; the original starts on the playlists.

@@ -1,6 +1,10 @@
 // Folia entry point: sets up logging, settings and text, then hands control to the UI.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use folia_i18n::I18n;
 use folia_store::{
     AppDirs, AppearanceSettings, DeveloperSettings, GeneralSettings, PlaybackSettings, PlayerSettings, RuntimeLog,
@@ -52,6 +56,7 @@ impl<S: Subscriber> Layer<S> for SessionLines {
 fn init_logging(dirs: &AppDirs, developer: &DeveloperSettings) -> RuntimeLog {
     let filter = EnvFilter::try_from_env("FOLIA_LOG").unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG));
     let path = dirs.data.join("logs").join("runtime").join("folia.log");
+    let crash_dir = dirs.data.join("logs").join("crash");
     let log = RuntimeLog::new(path.clone());
     log.configure(developer.console_capture_enabled, developer.runtime_log_enabled, developer.runtime_log_mode);
     let session = SessionLines { log: log.clone() };
@@ -59,20 +64,104 @@ fn init_logging(dirs: &AppDirs, developer: &DeveloperSettings) -> RuntimeLog {
     if developer.runtime_log_enabled {
         tracing::info!(path = %path.display(), mode = ?developer.runtime_log_mode, "runtime log file on");
     }
-    let hook = log.clone();
+    install_panic_hook(log.clone(), crash_dir);
+    log
+}
+
+static PANIC_SHOWN: AtomicBool = AtomicBool::new(false);
+
+fn install_panic_hook(log: RuntimeLog, crash_dir: PathBuf) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
         tracing::error!(%info, %backtrace, "panic");
-        if hook.file_enabled() {
-            hook.sync();
+        if log.file_enabled() {
+            log.sync();
         }
+        let report = format_crash_report(info, &backtrace);
+        let saved = write_crash_report(&crash_dir, &report);
         previous(info);
+        if !PANIC_SHOWN.swap(true, Ordering::SeqCst) {
+            if let Some(path) = saved.as_deref()
+                && spawn_crash_dialog(path)
+            {
+                std::process::exit(101);
+            }
+            show_crash_dialog(&report, saved.as_deref());
+        }
     }));
-    log
+}
+
+fn crash_dialog_arg() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--crash-dialog")) {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+fn spawn_crash_dialog(report_path: &Path) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    std::process::Command::new(exe).arg("--crash-dialog").arg(report_path).spawn().is_ok()
+}
+
+fn run_crash_dialog(report_path: &Path) {
+    let report = std::fs::read_to_string(report_path).unwrap_or_else(|_| "无法读取崩溃日志。".to_owned());
+    show_crash_dialog(&report, Some(report_path));
+}
+
+fn panic_summary(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info
+        .payload()
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic");
+    match info.location() {
+        Some(loc) => format!("{payload} ({}:{}:{})", loc.file(), loc.line(), loc.column()),
+        None => payload.to_owned(),
+    }
+}
+
+fn format_crash_report(info: &std::panic::PanicHookInfo<'_>, backtrace: &std::backtrace::Backtrace) -> String {
+    let summary = panic_summary(info);
+    format!("Folia v{}\n{summary}\n\nBacktrace:\n{backtrace}\n", env!("CARGO_PKG_VERSION"))
+}
+
+fn write_crash_report(crash_dir: &Path, report: &str) -> Option<PathBuf> {
+    std::fs::create_dir_all(crash_dir).ok()?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let path = crash_dir.join(format!("crash-{stamp}.log"));
+    std::fs::write(&path, report).ok()?;
+    Some(path)
+}
+
+fn show_crash_dialog(report: &str, saved: Option<&Path>) {
+    let mut lines = report.lines();
+    let _version = lines.next();
+    let summary = lines.next().unwrap_or("unknown panic");
+    let bt_lines: Vec<&str> = report.split_once("Backtrace:\n").map_or_else(Vec::new, |(_, bt)| bt.lines().collect());
+    let mut preview = bt_lines.iter().take(16).copied().collect::<Vec<_>>().join("\n");
+    if bt_lines.len() > 16 {
+        preview.push_str("\n...");
+    }
+    let mut description = format!("不好~因为杂鱼悠悠写得太垃圾了报错了呢\n\n{summary}\n\n错误堆栈:\n{preview}");
+    if let Some(path) = saved {
+        description.push_str(&format!("\n\n完整崩溃日志已保存至:\n{}", path.display()));
+    }
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Folia")
+        .set_description(description)
+        .show();
 }
 
 fn main() -> anyhow::Result<()> {
+    if let Some(report_path) = crash_dialog_arg() {
+        run_crash_dialog(&report_path);
+        return Ok(());
+    }
     let dirs = AppDirs::new(APP_DIR)?;
     let store = Store::at(&dirs.config);
     let developer: DeveloperSettings = store.load_or_default();

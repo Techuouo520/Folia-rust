@@ -77,6 +77,7 @@ pub mod song_theme;
 mod sources;
 mod splash;
 mod storage;
+pub mod updater;
 pub use storage::Message as StorageMessage;
 mod status_toast;
 mod subtitle_text;
@@ -251,6 +252,7 @@ pub enum Message {
     SongTheme(song_theme::Message),
     /// The developer page, its log panel and the two overlays.
     Developer(developer::Message),
+    Updater(updater::Message),
     Workbench(workbench::Message),
     LanguagePicked(LanguagePreference),
     Theme(ThemeMode),
@@ -381,6 +383,7 @@ pub struct Shell {
     visualizer: VisualizerSettings,
     developer: developer::Developer,
     developer_settings: folia_store::DeveloperSettings,
+    updater: updater::Updater,
     graphics: folia_store::GraphicsSettings,
     scene: folia_store::SceneSettings,
     scene_window: Option<scene_settings::State>,
@@ -627,6 +630,7 @@ impl Shell {
         home.restore_queue_island(init.general.wall_tools_queue_island_open);
         let equalizer = folia_player::Parameters::of(&init.audio.equalizer);
         let replay_gain = init.audio.replay_gain_mode;
+        updater::cleanup_old_binary();
         let mut developer = developer::Developer::default();
         developer.refresh_log(&init.runtime_log);
         let memory_monitor =
@@ -668,6 +672,7 @@ impl Shell {
             visualizer: init.visualizer,
             developer,
             developer_settings: init.developer,
+            updater: updater::Updater::default(),
             applied_gpu: init.graphics.gpu_preference,
             graphics: init.graphics,
             scene: init.scene,
@@ -767,6 +772,19 @@ impl Shell {
         let motion = if shell.graphics.motion.follow_system { graphics::poll() } else { Task::none() };
         let restore = playback_session::load(shell.store.clone());
         let remote = remote::load(shell.store.clone());
+        let auto_update = if !cfg!(debug_assertions)
+            && updater::should_auto_check(
+                shell.general.auto_check_updates,
+                shell.general.last_update_check,
+                updater::now_unix_secs(),
+            ) {
+            Task::future(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Message::Updater(updater::Message::AutoCheck)
+            })
+        } else {
+            Task::none()
+        };
         (
             shell,
             Task::batch([
@@ -784,6 +802,7 @@ impl Shell {
                 iced::system::theme().map(Message::SystemTheme),
                 scene_sound_task,
                 restore,
+                auto_update,
             ]),
         )
     }
@@ -1820,6 +1839,7 @@ impl Shell {
                 task
             }
             Message::Developer(message) => self.developer(message),
+            Message::Updater(message) => self.updater_message(message),
             Message::Storage(message) => self.storage_message(message),
             Message::LanguagePicked(preference) => self.set_language(preference),
             Message::Theme(mode) => {
@@ -3139,6 +3159,8 @@ impl Shell {
                 developer_settings: &self.developer_settings,
                 runtime_log: &self.runtime_log,
                 memory_log_path: self.memory_monitor.log_path(),
+                updater: &self.updater,
+                auto_check_updates: self.general.auto_check_updates,
             };
             frame = frame.push(window.view(&self.i18n, &self.theme, daylight, self.window_size, values));
         }
@@ -3594,6 +3616,122 @@ impl Shell {
             );
         }
         Subscription::batch(parts)
+    }
+
+    fn updater_message(&mut self, message: updater::Message) -> Task<Message> {
+        use updater::{ApplyOutcome, Message as Msg, Status};
+        match message {
+            Msg::AutoCheck => {
+                if !self.general.auto_check_updates || !matches!(self.updater.status, Status::Idle) {
+                    return Task::none();
+                }
+                let generation = self.updater.next_generation();
+                updater::check_task(generation, false)
+            }
+            Msg::Check => {
+                let generation = self.updater.next_generation();
+                self.updater.status = Status::Checking;
+                updater::check_task(generation, true)
+            }
+            Msg::Checked(generation, manual, result) => {
+                if generation != self.updater.current_generation() {
+                    return Task::none();
+                }
+                self.general.last_update_check = Some(updater::now_unix_secs());
+                let persist = save(&self.store, &self.general);
+                match result {
+                    Ok(Some(update)) => {
+                        if !manual && self.general.skipped_update_version.as_deref() == Some(update.version.as_str()) {
+                            return persist;
+                        }
+                        self.updater.status = Status::Available(update);
+                    }
+                    Ok(None) => {
+                        if manual {
+                            self.updater.status = Status::UpToDate;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "update check failed");
+                        if manual {
+                            self.updater.status = Status::Error(err);
+                        }
+                    }
+                }
+                persist
+            }
+            Msg::Download => {
+                let Status::Available(update) = self.updater.status.clone() else { return Task::none() };
+                let generation = self.updater.next_generation();
+                self.updater.status = Status::Downloading(update.clone());
+                updater::download_task(generation, update, self.data_dir.clone())
+            }
+            Msg::Downloaded(generation, result) => {
+                if generation != self.updater.current_generation() {
+                    return Task::none();
+                }
+                let Status::Downloading(update) = self.updater.status.clone() else { return Task::none() };
+                match result {
+                    Ok(path) => self.updater.status = Status::Ready { update, path },
+                    Err(err) => {
+                        tracing::warn!(error = %err, "update download failed");
+                        self.updater.status = Status::Error(err);
+                    }
+                }
+                Task::none()
+            }
+            Msg::Install => {
+                let Status::Ready { update, path } = self.updater.status.clone() else { return Task::none() };
+                let generation = self.updater.next_generation();
+                let version = update.version.clone();
+                self.updater.status = Status::Installing(update);
+                updater::install_task(generation, path, self.data_dir.clone(), version)
+            }
+            Msg::Installed(generation, result) => {
+                if generation != self.updater.current_generation() {
+                    return Task::none();
+                }
+                match result {
+                    Ok(ApplyOutcome::Restarted) => self.request_close(),
+                    Ok(ApplyOutcome::OpenedFolder(dir)) => {
+                        self.updater.status = Status::OpenedFolder(dir);
+                        Task::none()
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "update install failed");
+                        self.updater.status = Status::Error(err);
+                        Task::none()
+                    }
+                }
+            }
+            Msg::Skip => {
+                if let Status::Available(update) = &self.updater.status {
+                    self.general.skipped_update_version = Some(update.version.clone());
+                    self.updater.status = Status::Idle;
+                    return save(&self.store, &self.general);
+                }
+                Task::none()
+            }
+            Msg::OpenFolder => {
+                let dir = match &self.updater.status {
+                    Status::Ready { path, .. } => {
+                        path.parent().map(std::path::Path::to_path_buf).unwrap_or_else(|| self.data_dir.join("updates"))
+                    }
+                    Status::OpenedFolder(dir) => dir.clone(),
+                    _ => self.data_dir.join("updates"),
+                };
+                let _ = open::that(dir);
+                Task::none()
+            }
+            Msg::OpenUrl(url) => {
+                let _ = open::that(url);
+                Task::none()
+            }
+            Msg::SetAutoCheck(enabled) => {
+                self.general.auto_check_updates = enabled;
+                save(&self.store, &self.general)
+            }
+        }
     }
 
     fn developer(&mut self, message: developer::Message) -> Task<Message> {
