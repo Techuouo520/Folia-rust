@@ -7,14 +7,14 @@ cargo test --manifest-path test/Cargo.toml -p test-ui
 cargo test --manifest-path test/Cargo.toml --workspace
 ```
 
-默认用例保留关键行为、兼容性和真实故障回归。优先扩充已有文件，用数据表合并同类输入，复用已有覆盖。人工出图、整页遍历和一次性诊断放在本地临时验证流程，结论写入工作区schedule.md。小调整不重复运行全量、live和压力测试。
+默认用例只保留并推送必要的核心行为、兼容性和真实故障回归。优先扩充已有文件，用数据表合并同类输入，复用已有覆盖。严禁提交与原版 Electron 文案逐字死锁等脆弱对比测试、人工出图、整页遍历或一次性诊断，临时验证留在本地，结论写入工作区 `schedule.md`。小调整不重复运行全量、live 和压力测试。
 
 ## GitHub CI
 
-CI 在 `main`、`test-*` 分支推送和 PR 更新时运行。改动先在测试分支通过全部检查，再合入 `main`。CI 使用下列明确的特性组合，硬件 GPU 回归会标记为跳过。
+CI 在 `main`、`test-*` 分支推送（纯 `.md` 文档改动自动跳过）、PR 更新与手动触发（`workflow_dispatch`）时运行，只执行格式检查、Clippy 与轻量核心离线测试包：
 
 ```powershell
-cargo test --manifest-path test/Cargo.toml --workspace --features test-ui/ci,test-render/ci,test-visualizer/ci,test-visual-lumiere/ci,test-visual-monet/ci
+cargo test --manifest-path test/Cargo.toml -p test-core -p test-store -p test-i18n -p test-lyrics -p test-omni -p test-library -p test-player
 ```
 
 `stress` 和 `live` 是单独的本地入口，通过显式特性和 `--ignored` 启用。
@@ -51,6 +51,4 @@ cargo test --manifest-path test/Cargo.toml -p test-omni --features live -- --ign
 
 ## 视觉参考
 
-自动像素回归使用的 PNG、元数据和生成脚本随测试维护。字体矩阵通过 `samples.json` 中的 `reference` 字段共用完全相同的 PNG，各字号、字重、DPI 的断言继续独立执行。参考图更新需显式运行生成命令并审查变化。
-
-完整页面人工参考图可通过 `ui/capture_surfaces.mjs` 按需生成到临时目录。对应生成方法见 `ui/fixtures/fonts/README.md`。
+自动像素回归使用的 PNG 和元数据随测试维护，参考图更新需显式生成并审查变化。

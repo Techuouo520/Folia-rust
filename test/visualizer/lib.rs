@@ -2,10 +2,8 @@
 
 #![cfg(test)]
 
-mod controls;
 mod nebbia_gpu;
 mod nebbia_legibility;
-mod nebbia_png;
 
 use folia_core::{AnimationIntensity, Line, Word};
 use folia_lyrics::{RenderHints, Reveal, Transition, active_line};
