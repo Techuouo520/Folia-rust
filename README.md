@@ -28,7 +28,7 @@
 - **GPU 直绘**：界面与歌词动画由 iced + wgpu 绘制，着色器为 WGSL。
 - **不动不画**：没有动画时停止帧循环，空闲时不占 CPU。
 
-安卓端见 [Folia-rust-android](https://github.com/Techuouo520/Folia-rust-android)，与本项目共用 Rust 核心，开发中。
+安卓端见 [Folia-rust-android](https://github.com/Techuouo520/Folia-rust-android)，独立维护精简的移动端 Rust 核心，开发中。
 
 ## 特性
 
