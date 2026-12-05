@@ -4,6 +4,7 @@
 
 mod catalog;
 mod chrome_motion;
+mod developer;
 mod loading;
 mod login_methods;
 #[cfg(test)]

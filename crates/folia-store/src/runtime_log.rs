@@ -1,5 +1,6 @@
 // The session log kept in memory for the developer page, and the same lines written to a file when asked.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +14,14 @@ use tracing::field::{Field, Visit};
 use crate::developer::LogMode;
 use crate::file_log::FileLog;
 use crate::log_file::{LOG_ENTRIES, LOG_LINES};
+
+/// Longest text kept for one event, in bytes, marker included.
+///
+/// A single debug field can contain a whole image or buffer; keeping it whole would make the panel lay out
+/// megabytes of text on every refresh and the file writer copy them over and over.
+pub const LOG_MESSAGE_LIMIT: usize = 4096;
+/// Marks a message that was cut at [`LOG_MESSAGE_LIMIT`].
+const CLIPPED: &str = " …[truncated]";
 
 /// One recorded line: the tracing level, the module target it came from, and its rendered text.
 #[derive(Debug, Clone)]
@@ -54,7 +63,7 @@ impl RuntimeLog {
     pub fn record_event(&self, event: &tracing::Event<'_>) {
         let mut text = EventText::default();
         event.record(&mut text);
-        self.push(*event.metadata().level(), event.metadata().target(), &text.0);
+        self.push(*event.metadata().level(), event.metadata().target(), &text.text);
     }
 
     pub fn new(path: PathBuf) -> Self {
@@ -92,16 +101,17 @@ impl RuntimeLog {
         if !self.inner.capture.load(Ordering::Relaxed) {
             return;
         }
+        let message = bounded(message);
         let at = SystemTime::now();
         if self.inner.file_on.load(Ordering::Relaxed) {
-            self.inner.file.write(&file_line(at, level, target, message));
+            self.inner.file.write(&file_line(at, level, target, &message));
         }
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         let mut lines = self.inner.lines.lock();
         if lines.len() >= LOG_ENTRIES {
             lines.pop_front();
         }
-        lines.push_back(LogLine { id, at, level, target: target.to_owned(), message: message.to_owned() });
+        lines.push_back(LogLine { id, at, level, target: target.to_owned(), message: message.into_owned() });
     }
 
     pub fn entries(&self) -> Vec<LogLine> {
@@ -165,8 +175,14 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// Renders one tracing event into the text the session log panel shows and the file keeps.
+///
+/// The buffer stops at [`LOG_MESSAGE_LIMIT`]; writing past it fails so the debug formatter stops walking the value
+/// instead of rendering megabytes that would be thrown away.
 #[derive(Default)]
-struct EventText(String);
+struct EventText {
+    text: String,
+    clipped: bool,
+}
 
 impl Visit for EventText {
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
@@ -186,11 +202,52 @@ impl EventText {
     fn record(&mut self, field: &Field, value: &dyn std::fmt::Display) {
         use std::fmt::Write as _;
         if field.name() == "message" {
-            let _ = write!(self.0, "{value}");
+            let _ = write!(self, "{value}");
         } else {
-            let _ = write!(self.0, " {}={value}", field.name());
+            let _ = write!(self, " {}={value}", field.name());
         }
     }
+}
+
+impl std::fmt::Write for EventText {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if self.clipped {
+            return Err(std::fmt::Error);
+        }
+        let room = LOG_MESSAGE_LIMIT - self.text.len();
+        if text.len() <= room {
+            self.text.push_str(text);
+            return Ok(());
+        }
+        self.clipped = true;
+        if room < CLIPPED.len() {
+            let keep = floor_char_boundary(&self.text, LOG_MESSAGE_LIMIT - CLIPPED.len());
+            self.text.truncate(keep);
+        } else {
+            let keep = floor_char_boundary(text, room - CLIPPED.len());
+            self.text.push_str(&text[..keep]);
+        }
+        self.text.push_str(CLIPPED);
+        Err(std::fmt::Error)
+    }
+}
+
+/// Cuts a message recorded by a caller straight into the log, keeping the first characters and the marker.
+fn bounded(message: &str) -> Cow<'_, str> {
+    if message.len() <= LOG_MESSAGE_LIMIT {
+        return Cow::Borrowed(message);
+    }
+    let keep = floor_char_boundary(message, LOG_MESSAGE_LIMIT - CLIPPED.len());
+    Cow::Owned(format!("{}{CLIPPED}", &message[..keep]))
+}
+
+/// The largest index at or below `index` that does not split a UTF-8 character.
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 /// `error: cause: cause` on one line, for showing an error chain in the interface.

@@ -3,29 +3,13 @@
 use std::fs;
 use std::time::Duration;
 
-use folia_store::{DeveloperSettings, LogMode, MemoryMonitor, RuntimeLog, Store, StoreError, clamp_interval_ms};
+use folia_store::{
+    DeveloperSettings, LOG_MESSAGE_LIMIT, LogMode, MemoryMonitor, RuntimeLog, Store, StoreError, clamp_interval_ms,
+};
 
 #[test]
 fn structured_error_causes_reach_both_memory_and_file() {
     use tracing_subscriber::prelude::*;
-    struct Capture(RuntimeLog);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
-        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-            self.0.record_event(event);
-        }
-    }
-    #[derive(Debug)]
-    struct Failure(std::io::Error);
-    impl std::fmt::Display for Failure {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("request failed")
-        }
-    }
-    impl std::error::Error for Failure {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(&self.0)
-        }
-    }
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("runtime.log");
     let log = RuntimeLog::new(path.clone());
@@ -39,6 +23,80 @@ fn structured_error_causes_reach_both_memory_and_file() {
     assert!(std::fs::read_to_string(path).unwrap().contains("error=request failed: operation timed out"));
 }
 use tracing::Level;
+
+struct Capture(RuntimeLog);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.record_event(event);
+    }
+}
+
+#[derive(Debug)]
+struct Failure(std::io::Error);
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request failed")
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Walks one pretty `Debug` value the way `iced_winit` reports its window attributes.
+#[derive(Debug)]
+struct WindowAttributes<'a> {
+    inner_size: (f32, f32),
+    window_icon: Icon<'a>,
+}
+
+#[derive(Debug)]
+struct Icon<'a> {
+    rgba: &'a [u8],
+}
+
+#[test]
+fn one_huge_event_is_kept_as_a_bounded_line() {
+    // `iced_winit` logs a window's whole icon (512×512 RGBA) through one pretty `Debug` event: millions of numbers.
+    // The panel lays every stored line out as text, so one unbounded line is enough to take the page down.
+    use tracing_subscriber::prelude::*;
+    let temp = tempfile::tempdir().unwrap();
+    let log = RuntimeLog::new(temp.path().join("runtime.log"));
+    let rgba = vec![0_u8; 512 * 512 * 4];
+    let attributes = WindowAttributes { inner_size: (1200.0, 800.0), window_icon: Icon { rgba: &rgba } };
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(Capture(log.clone())), || {
+        tracing::info!("Window attributes for id `Id(1)`: {attributes:#?}");
+    });
+    let line = &log.entries()[0];
+    assert!(line.message.contains("Window attributes"), "{}", &line.message[..64.min(line.message.len())]);
+    assert!(
+        line.message.ends_with("…[truncated]"),
+        "cut line has no marker: {:?}",
+        &line.message[line.message.len().saturating_sub(40)..]
+    );
+    assert!(line.message.len() <= LOG_MESSAGE_LIMIT, "one line kept {} bytes", line.message.len());
+}
+
+#[test]
+fn a_huge_pushed_line_is_cut_before_it_reaches_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runtime.log");
+    let log = RuntimeLog::new(path.clone());
+    log.configure(true, true, LogMode::Overwrite);
+    let huge = "0, ".repeat(2_000_000);
+    log.push(Level::INFO, "iced_winit", &huge);
+    log.push(Level::INFO, "folia_store", &"日志 ".repeat(100_000));
+    log.sync();
+    for line in log.entries() {
+        assert!(line.message.len() <= LOG_MESSAGE_LIMIT, "one line kept {} bytes", line.message.len());
+    }
+    let file = fs::read_to_string(&path).unwrap();
+    assert!(file.len() <= 16 * 1024, "the file kept {} bytes", file.len());
+}
 
 fn lines(path: &std::path::Path) -> Vec<String> {
     fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()
