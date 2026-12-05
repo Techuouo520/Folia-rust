@@ -40,7 +40,7 @@ pub use playback::PlaybackSettings;
 pub use playback_session::{FmSession, PlaybackSession};
 pub use player::{BOTTOM_BAR_BASE, PlayerSettings, bottom_bar_max_offset, clamp_bottom_bar_offset};
 pub use remote::{RemoteAppearance, RemoteBackground, RemoteChrome, RemoteSettings, RemoteSource};
-pub use runtime_log::{LogLine, RuntimeLog, clock, error_chain, iso};
+pub use runtime_log::{LOG_MESSAGE_LIMIT, LogLine, RuntimeLog, clock, error_chain, iso};
 pub use scene::{SceneOptions, SceneSettings};
 pub use smart_beat::{
     BeatEffectSetting, NEBBIA_AQUA_BEAT, NEBBIA_DRIZZLE_RIDE, SMART_BEAT_KEY, SmartBeatMode, SmartBeatSettings,
